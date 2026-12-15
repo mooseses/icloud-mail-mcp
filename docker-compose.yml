@@ -1,0 +1,27 @@
+services:
+  icloud-mail-mcp:
+    build: .
+    image: icloud-mail-mcp:latest
+    container_name: icloud-mail-mcp
+    restart: unless-stopped
+    env_file: .env
+    # Run as the owner of ./data so send-log.jsonl is writable.
+    # Set PUID/PGID in your shell or leave the defaults (uid 1026, gid 100 = users).
+    user: "${PUID:-1026}:${PGID:-100}"
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/app/data
+      # Files you put here can be attached with outbox_path; the container can only read them.
+      - ./outbox:/app/outbox:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    # 256m leaves room for a 10 MB attachment (measured peak about 180 MB);
+    # with 128m, set MAX_ATTACHMENTS_MB=3 in .env.
+    mem_limit: 256m
+    pids_limit: 64
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
