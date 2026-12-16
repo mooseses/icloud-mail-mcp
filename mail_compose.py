@@ -288,9 +288,10 @@ def build_html(html_body: str, css: str | None) -> str:
     if re.search(r"<html[\s>]", html_body, re.I):
         if style:
             if re.search(r"</head\s*>", html_body, re.I):
-                html_body = re.sub(r"</head\s*>", style + "</head>", html_body, count=1, flags=re.I)
+                html_body = re.sub(r"</head\s*>", lambda m: style + m.group(0), html_body,
+                                   count=1, flags=re.I)
             else:
-                html_body = re.sub(r"(<html[^>]*>)", r"\1<head>" + style.replace("\\", "\\\\") + "</head>",
+                html_body = re.sub(r"<html[^>]*>", lambda m: m.group(0) + "<head>" + style + "</head>",
                                    html_body, count=1, flags=re.I)
         return html_body
     return ("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n"
