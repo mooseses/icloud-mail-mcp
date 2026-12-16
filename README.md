@@ -8,7 +8,8 @@ A small, self-hosted MCP server for one iCloud Mail account. It runs FastMCP ove
 |---|---|---|
 | `list_mailboxes` | Lists the folders and their IMAP flags | readOnlyHint |
 | `search_messages` | Searches one mailbox by text, from, to, subject, date range and unseen. Returns header summaries with UIDs, newest first (max 50) | readOnlyHint |
-| `read_message` | Returns the headers and the text body of one message, with HTML converted to text. Attachments are described by name, type and size, whereas their content is never returned | readOnlyHint |
+| `read_message` | Returns the headers and the text body of one message, converting HTML to text. Attachments are listed with their index, name, type and size, and images shown inside the HTML are listed under `inline_images` with their Content-ID. With `raw_html=true`, the original HTML part is also returned unchanged (limited by `max_chars`, up to 500,000 characters, with a `html_truncated` flag), which keeps details that the text conversion drops, such as image alt text and image URLs. The message is fetched with `EXAMINE` and `BODY.PEEK`, so it is not marked as read | readOnlyHint |
+| `read_attachment` | Returns the content of one attachment or inline image, chosen by index, file name or Content-ID. Images are returned as images, and large ones are scaled down to at most 1568 pixels. PDF and Word (.docx) files are returned as extracted text; for scanned PDFs without a text layer, up to three page images are returned instead. HTML, CSV, JSON, ICS and other text files are returned as text. Other types, such as executables and archives, are refused. The message is fetched read-only, in the same way as `read_message` | readOnlyHint |
 | `send_email` | Sends a message through `smtp.mail.me.com:587` with STARTTLS, then APPENDs a copy to Sent. The message may contain plain text, HTML with CSS, and attachments, as described under "Composing" | destructiveHint, openWorldHint |
 | `save_draft` | Builds the same message as `send_email` and saves it to Drafts instead of sending it, so that it can be reviewed and sent from Apple Mail or iCloud.com | none of the three hints |
 | `list_outbox_files` | Lists the names and sizes of the files in the `outbox/` folder, which can be attached | readOnlyHint |
@@ -27,6 +28,7 @@ The reading tools wrap their results in a note which states that the email conte
 
 ## Safety design
 
+- **Reading attachments.** `read_attachment` returns the content inside the same untrusted-data note as `read_message`. Messages above `MAX_MESSAGE_BYTES` (10 MB) are refused. Images above 40 million pixels, Word files whose text exceeds 20 MB when unpacked, Word files with XML entity declarations and password-protected PDFs are refused, and at most 100 PDF pages are read. One attachment is processed at a time, which keeps the memory use below about 170 MB.
 - **Reading never changes mail.** Mailboxes are opened with `EXAMINE` (read-only), and bodies are fetched only with `BODY.PEEK`; consequently, no message is marked as read.
 - **IMAP allow-list.** `GuardedIMAP` refuses every command except CAPABILITY, LOGIN, LOGOUT, NOOP, LIST, EXAMINE, SEARCH, FETCH, `UID SEARCH`, `UID FETCH` and APPEND. Consequently, STORE, MOVE, COPY, EXPUNGE, DELETE, SELECT, CLOSE and CREATE are never transmitted to the server. FETCH is refused unless it uses `BODY.PEEK`, and APPEND is allowed only to the Sent mailbox, when a copy of a sent message is saved, and to the Drafts mailbox, when a draft is saved.
 - **Sending:**
@@ -99,6 +101,7 @@ The script builds the image and tests it on port 18765, so it can run beside the
 
 - `server.py`: the MCP server and its tools
 - `oauth.py`: the single-owner sign-in layer
+- `mail_read.py`: extraction of text and images from attachments (read-only)
 - `mail_compose.py`: HTML cleaning, attachments and the MIME structure of outgoing messages
 - `scripts/smoke-test.sh` and `scripts/oauth-local-test.py`: the tests
 - `requirements.txt`: pinned versions: mcp 1.30.0, uvicorn 0.57.0, anyio 4.16.0

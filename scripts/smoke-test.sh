@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the image and test it WITHOUT iCloud credentials:
-#   phase 1 (no sign-in layer): the 3 read tools list over /mcp from localhost,
+#   phase 1 (no sign-in layer): the 4 read tools list over /mcp from localhost,
 #            send_email is absent while sending is off, a wrong Host gets 421
 #   phase 2 (sign-in layer on, throwaway passphrase): /mcp without a token gets
 #            401, and the full OAuth flow (scripts/oauth-local-test.py) passes
@@ -124,7 +124,7 @@ start_container
 echo "== tools/list from localhost"
 OUT=$($CURL -H "$H1" -H "$H2" "http://localhost:$PORT/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' 2>&1) || echo "curl error: $OUT"
-for t in list_mailboxes search_messages read_message; do
+for t in list_mailboxes search_messages read_message read_attachment; do
   if echo "$OUT" | grep -q "\"name\":\"$t\""; then echo "PASS tool $t"; else echo "FAIL tool $t"; FAIL=1; fi
 done
 if echo "$OUT" | grep -q '"name":"send_email"'; then
