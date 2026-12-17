@@ -6,7 +6,8 @@ PKCE, /register, /revoke) and the bearer-token middleware. This module adds:
 - storage for clients and tokens (data/oauth-state.json, tokens stored only
   as SHA-256 hashes, written atomically with mode 0600),
 - an owner sign-in page at /login, checked against an scrypt hash of the
-  owner passphrase, with a global lockout after repeated failures,
+  owner passphrase, with a lockout after repeated failures that is kept
+  per source address and survives a restart (data/oauth-lockout.json),
 - restrictions: registered redirect URIs must be on an allow-list, tokens
   are bound to this server's resource URL, refresh tokens rotate, and the
   reuse of a rotated refresh token revokes every token of that client.
@@ -18,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -48,11 +50,17 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 log = logging.getLogger("icloud-mail-mcp.oauth")
 
+# Shown on the owner sign-in page. The iCloud server leaves it unset; a server
+# for another provider sets it before importing this module.
+SERVICE_NAME = os.environ.get("MCP_SERVICE_NAME", "").strip() or "iCloud Mail"
+
 SCOPE_READ = "mail.read"
 SCOPE_SEND = "mail.send"
+SCOPE_MODIFY = "mail.modify"
 SCOPE_LABELS = {
     SCOPE_READ: "Read your mail (search and read; nothing is marked read)",
     SCOPE_SEND: "Send email from your address",
+    SCOPE_MODIFY: "Edit drafts and delete mail (deleted mail goes to the trash first)",
 }
 
 DEFAULT_REDIRECT_URIS = [
@@ -65,8 +73,15 @@ PENDING_TTL = 600         # time allowed to finish the sign-in page (s)
 MAX_PENDING = 20
 MAX_CLIENTS = 50
 MAX_REGISTRATIONS_PER_HOUR = 20
-LOCKOUT_FAILURES = 5      # failed sign-ins within LOCKOUT_WINDOW lock the page
+LOCKOUT_FAILURES = 5      # failed sign-ins from one source within LOCKOUT_WINDOW lock that source
 LOCKOUT_WINDOW = 900
+# Overall ceiling: once this many failures from all sources fall within the
+# window, every source that has failed at least once is locked too, while a
+# source with no failure (the owner, in the normal case) can still sign in.
+# A prober with many addresses therefore gets one guess per address at most,
+# and cannot lock the owner out with failures of its own.
+LOCKOUT_GLOBAL_FAILURES = 20
+MAX_LOCKOUT_SOURCES = 1000  # sources remembered at once (oldest dropped first)
 MAX_ATTEMPTS_PER_REQUEST = 3
 MIN_PASSPHRASE_CHARS = 16
 
@@ -138,24 +153,98 @@ def _norm_url(u: str | None) -> str:
 _LOOPBACK_RE = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?(/[^\s#]*)?$")
 
 
+def _parse_trusted_proxies(value: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            log.warning("Ignoring invalid OAUTH_TRUSTED_PROXIES entry %r", item)
+    return nets
+
+
+# Peers whose X-Forwarded-For header is believed. The default covers a proxy
+# in the same network namespace, such as the Tailscale sidecar (tailscale
+# serve sets X-Forwarded-For to the address it accepted the connection from,
+# which for Funnel is the public client). Without a trusted proxy, the TCP
+# peer address is used.
+DEFAULT_TRUSTED_PROXIES = os.environ.get("OAUTH_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
+
+
+def _ip(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not value:
+        return None
+    value = value.strip()
+    if value.startswith("[") and "]" in value:  # [v6]:port
+        value = value[1:value.index("]")]
+    elif value.count(":") == 1:  # v4:port
+        value = value.split(":", 1)[0]
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _source_key(addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> str:
+    """Failures are counted per IPv4 address and per IPv6 /64, since one
+    IPv6 client usually controls a whole /64."""
+    if addr is None:
+        return "unknown"
+    if isinstance(addr, ipaddress.IPv6Address):
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
+
+
+def client_source(request: Request, trusted_proxies) -> str:
+    """The address a sign-in attempt comes from.
+
+    Only the right-most X-Forwarded-For entry is used, and only when the TCP
+    peer is a trusted proxy: that entry is the one the proxy itself added,
+    whereas entries further left come from the client and can be forged."""
+    peer = _ip(request.client.host if request.client else None)
+    if peer is not None and any(peer in net for net in trusted_proxies):
+        forwarded = request.headers.get("x-forwarded-for", "")
+        last = forwarded.split(",")[-1] if forwarded else ""
+        fwd = _ip(last)
+        if fwd is not None:
+            return _source_key(fwd)
+    return _source_key(peer)
+
+
 class OwnerOAuthProvider:
     """OAuthAuthorizationServerProvider for exactly one human owner."""
 
     def __init__(self, *, issuer_url: str, resource_url: str, password_hash: str,
                  state_path: Path, audit_path: Path, scopes: list[str],
                  extra_redirect_uris: list[str], allow_loopback_redirects: bool,
-                 access_ttl: int, refresh_ttl: int, send_note: str = "") -> None:
+                 access_ttl: int, refresh_ttl: int, send_note: str = "",
+                 modify_note: str = "",
+                 lockout_path: Path | None = None,
+                 trusted_proxies: str | None = None) -> None:
         parse_passphrase_hash(password_hash)  # fail fast on a bad value
         self.issuer_url = issuer_url.rstrip("/")
         self.resource_url = resource_url
         self.password_hash = password_hash
         self.state_path = state_path
         self.audit_path = audit_path
+        self.lockout_path = lockout_path or state_path.parent / "oauth-lockout.json"
+        self.trusted_proxies = _parse_trusted_proxies(
+            DEFAULT_TRUSTED_PROXIES if trusted_proxies is None else trusted_proxies)
         self.scopes = scopes
         # mail.send is never granted automatically: the owner ticks it on the
         # sign-in page, whatever scope the client asked for or registered.
         self.send_available = SCOPE_SEND in scopes
         self.send_note = send_note
+        # mail.modify (edit drafts, delete mail) works the same way: only a
+        # tick by the owner on the sign-in page grants it.
+        self.modify_available = SCOPE_MODIFY in scopes
+        self.modify_note = modify_note
         self.allowed_redirects = set(DEFAULT_REDIRECT_URIS) | set(extra_redirect_uris)
         self.allow_loopback = allow_loopback_redirects
         self.access_ttl = access_ttl
@@ -164,7 +253,8 @@ class OwnerOAuthProvider:
         self._lock = threading.RLock()
         self._codes: dict[str, AuthorizationCode] = {}
         self._pending: dict[str, dict[str, Any]] = {}
-        self._failures: deque[float] = deque()
+        # Failed passphrases per source: {source: [time, ...]}, oldest first.
+        self._failures: dict[str, list[float]] = self._load_failures()
         self._registrations: deque[float] = deque()
         self._verify_lock = anyio.Lock()  # one scrypt check at a time (memory)
         self._state = self._load()
@@ -221,6 +311,77 @@ class OwnerOAuthProvider:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+    def _load_failures(self) -> dict[str, list[float]]:
+        """Read the lockout state kept across restarts, without stale entries."""
+        try:
+            raw = json.loads(self.lockout_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError) as exc:
+            log.warning("Cannot read %s (%s); starting with no failed sign-ins",
+                        self.lockout_path, exc)
+            return {}
+        out: dict[str, list[float]] = {}
+        cutoff = time.time() - LOCKOUT_WINDOW
+        items = raw.get("failures", {}) if isinstance(raw, dict) else {}
+        if not isinstance(items, dict):
+            return {}
+        for source, times in items.items():
+            if not isinstance(source, str) or not isinstance(times, list):
+                continue
+            kept = sorted(float(t) for t in times
+                          if isinstance(t, (int, float)) and t >= cutoff)
+            if kept:
+                out[source[:64]] = kept[-LOCKOUT_GLOBAL_FAILURES:]
+        return out
+
+    def _save_failures(self) -> None:
+        """Write the lockout state atomically (mode 0600). A failed write is
+        logged and the state is kept in memory, so a full disk never opens
+        the sign-in page wider than it was."""
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=str(self.lockout_path.parent), prefix=".oauth-lockout.")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"failures": self._failures}, fh)
+            os.replace(tmp, self.lockout_path)
+            tmp = None
+        except OSError as exc:
+            log.warning("Cannot save the sign-in lockout state: %s", exc)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def _prune_failures(self, now: float) -> bool:
+        cutoff = now - LOCKOUT_WINDOW
+        changed = False
+        for source in list(self._failures):
+            kept = [t for t in self._failures[source] if t >= cutoff]
+            if len(kept) != len(self._failures[source]):
+                changed = True
+                if kept:
+                    self._failures[source] = kept
+                else:
+                    del self._failures[source]
+        return changed
+
+    def _record_failure(self, source: str, now: float) -> None:
+        self._prune_failures(now)
+        times = self._failures.setdefault(source, [])
+        times.append(now)
+        del times[:-LOCKOUT_GLOBAL_FAILURES]
+        while len(self._failures) > MAX_LOCKOUT_SOURCES:
+            oldest = min(self._failures, key=lambda s: self._failures[s][-1])
+            del self._failures[oldest]
+        self._save_failures()
 
     def _audit(self, event: str, **fields: Any) -> None:
         rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **fields}
@@ -300,6 +461,7 @@ class OwnerOAuthProvider:
                 "client_name": client.client_name or "(no name given)",
                 "params": params,
                 "send_requested": SCOPE_SEND in requested,
+                "modify_requested": SCOPE_MODIFY in requested,
                 "expires_at": now + PENDING_TTL,
                 "attempts": 0,
             }
@@ -405,11 +567,20 @@ class OwnerOAuthProvider:
 
     # ---------------- sign-in page ----------------
 
-    def _locked_out(self, now: float) -> float:
-        while self._failures and self._failures[0] < now - LOCKOUT_WINDOW:
-            self._failures.popleft()
-        if len(self._failures) >= LOCKOUT_FAILURES:
-            return self._failures[0] + LOCKOUT_WINDOW - now
+    def _locked_out(self, source: str, now: float) -> float:
+        """Seconds until this source may try again (0 when it may try now)."""
+        if self._prune_failures(now):
+            self._save_failures()
+        own = self._failures.get(source, [])
+        if len(own) >= LOCKOUT_FAILURES:
+            return own[-LOCKOUT_FAILURES] + LOCKOUT_WINDOW - now
+        if own:
+            everyone = sorted(t for times in self._failures.values() for t in times)
+            if len(everyone) >= LOCKOUT_GLOBAL_FAILURES:
+                # Wait until the overall count drops below the ceiling, or
+                # until this source's own failures expire, whichever is first.
+                return min(everyone[-LOCKOUT_GLOBAL_FAILURES] + LOCKOUT_WINDOW,
+                           own[-1] + LOCKOUT_WINDOW) - now
         return 0.0
 
     async def login(self, request: Request) -> Response:
@@ -421,13 +592,17 @@ class OwnerOAuthProvider:
                 return _page("Sign-in request expired",
                              "<p>This sign-in request is unknown or has expired. "
                              "Start the connection again from your MCP client.</p>", 400)
-            return _login_form(req, pending, self.send_available, self.send_note)
+            return _login_form(req, pending, self.send_available, self.send_note,
+                               modify_available=self.modify_available,
+                               modify_note=self.modify_note)
 
         form = await request.form()
         req = str(form.get("req", ""))
         action = str(form.get("action", ""))
         passphrase = str(form.get("passphrase", ""))
         allow_send = str(form.get("allow_send", "")) == "1"
+        allow_modify = str(form.get("allow_modify", "")) == "1"
+        source = client_source(request, self.trusted_proxies)
         now = time.time()
         with self._lock:
             pending = self._pending.get(req)
@@ -442,9 +617,9 @@ class OwnerOAuthProvider:
                 return RedirectResponse(construct_redirect_uri(
                     str(params.redirect_uri), error="access_denied", state=params.state), 303)
 
-            wait = self._locked_out(now)
+            wait = self._locked_out(source, now)
             if wait > 0:
-                self._audit("sign_in_locked_out", client_id=pending["client_id"])
+                self._audit("sign_in_locked_out", client_id=pending["client_id"], source=source)
                 return _page("Too many attempts",
                              f"<p>Sign-in is locked for about {int(wait // 60) + 1} minutes "
                              "after repeated wrong passphrases.</p>", 429)
@@ -457,23 +632,27 @@ class OwnerOAuthProvider:
             if not pending:
                 return _page("Sign-in request expired", "<p>Start again from your MCP client.</p>", 400)
             if not ok:
-                self._failures.append(time.time())
+                self._record_failure(source, time.time())
                 pending["attempts"] += 1
-                self._audit("sign_in_failed", client_id=pending["client_id"])
+                self._audit("sign_in_failed", client_id=pending["client_id"], source=source)
                 if pending["attempts"] >= MAX_ATTEMPTS_PER_REQUEST:
                     del self._pending[req]
                     return _page("Sign-in failed",
                                  "<p>Too many wrong passphrases for this request. "
                                  "Start again from your MCP client.</p>", 403)
                 return _login_form(req, pending, self.send_available, self.send_note,
-                                   error="Wrong passphrase.", status=403, send_checked=allow_send)
+                                   error="Wrong passphrase.", status=403, send_checked=allow_send,
+                                   modify_available=self.modify_available,
+                                   modify_note=self.modify_note, modify_checked=allow_modify)
 
             del self._pending[req]
-            # mail.read is always granted (/mcp requires it); mail.send only
-            # when sending is enabled AND the owner ticked the checkbox.
+            # mail.read is always granted (/mcp requires it); mail.send and
+            # mail.modify only when enabled on the server AND ticked by the owner.
             granted = [SCOPE_READ]
             if self.send_available and allow_send:
                 granted.append(SCOPE_SEND)
+            if self.modify_available and allow_modify:
+                granted.append(SCOPE_MODIFY)
             code = secrets.token_urlsafe(32)
             self._codes = {k: v for k, v in self._codes.items() if v.expires_at > time.time()}
             self._codes[code] = AuthorizationCode(
@@ -483,7 +662,7 @@ class OwnerOAuthProvider:
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
                 resource=self.resource_url, subject="owner",
             )
-        self._audit("sign_in_ok", client_id=pending["client_id"], scopes=granted,
+        self._audit("sign_in_ok", client_id=pending["client_id"], scopes=granted, source=source,
                     redirect_host=urlparse(str(params.redirect_uri)).netloc)
         return RedirectResponse(construct_redirect_uri(
             str(params.redirect_uri), code=code, state=params.state), 303)
@@ -526,7 +705,8 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
 
 def _login_form(req: str, pending: dict[str, Any], send_available: bool, send_note: str,
                 error: str | None = None, status: int = 200,
-                send_checked: bool = False) -> HTMLResponse:
+                send_checked: bool = False, *, modify_available: bool = False,
+                modify_note: str = "", modify_checked: bool = False) -> HTMLResponse:
     params: AuthorizationParams = pending["params"]
     dest = urlparse(str(params.redirect_uri))
     scopes = f"<li>{html.escape(SCOPE_LABELS[SCOPE_READ])}</li>"
@@ -536,12 +716,18 @@ def _login_form(req: str, pending: dict[str, Any], send_available: bool, send_no
         checked = " checked" if send_checked else ""
         scopes += (f"<li><label><input type=checkbox name=allow_send value=1{checked}> "
                    f"Also allow sending email from your address{html.escape(asked)}</label>{note}</li>")
+    if modify_available:
+        asked = " (requested by the application)" if pending.get("modify_requested") else ""
+        note = f"<br><small>{html.escape(modify_note)}</small>" if modify_note else ""
+        checked = " checked" if modify_checked else ""
+        scopes += (f"<li><label><input type=checkbox name=allow_modify value=1{checked}> "
+                   f"Also allow editing drafts and deleting mail{html.escape(asked)}</label>{note}</li>")
     err = f"<p class=err>{html.escape(error)}</p>" if error else ""
-    # Everything, including the "allow sending" checkbox, must sit inside the
+    # Everything, including the permission checkboxes, must sit inside the
     # <form>: a browser submits only the fields of the form itself.
     body = (
         "<form method=post action='login' autocomplete=off>"
-        "<p>An application is asking for access to your iCloud Mail through this server.</p>"
+        f"<p>An application is asking for access to your {html.escape(SERVICE_NAME)} through this server.</p>"
         "<dl>"
         f"<dt>Application (name supplied by the application)</dt><dd>{html.escape(pending['client_name'])}</dd>"
         f"<dt>Access is returned to</dt><dd>{html.escape(dest.scheme + '://' + dest.netloc)}</dd>"
@@ -557,4 +743,4 @@ def _login_form(req: str, pending: dict[str, Any], send_available: bool, send_no
         "<button type=submit name=action value=deny formnovalidate>Deny</button></div>"
         "</form>"
     )
-    return _page("Sign in to iCloud Mail MCP", body, status)
+    return _page(f"Sign in to {SERVICE_NAME} MCP", body, status)

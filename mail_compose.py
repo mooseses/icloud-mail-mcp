@@ -421,7 +421,8 @@ def resolve_attachments(
 
 def build_message(*, from_addr: str, to: list[str], cc: list[str], subject: str, date: str,
                   message_id: str, in_reply_to: str | None, text: str, html: str | None,
-                  attachments: list[ResolvedAttachment]) -> EmailMessage:
+                  attachments: list[ResolvedAttachment],
+                  references: str | None = None) -> EmailMessage:
     msg = EmailMessage(policy=email.policy.SMTP)
     msg["From"] = from_addr
     msg["To"] = ", ".join(to)
@@ -432,7 +433,11 @@ def build_message(*, from_addr: str, to: list[str], cc: list[str], subject: str,
     msg["Message-ID"] = message_id
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
-        msg["References"] = in_reply_to
+    # References carries the whole thread when it is known (update_draft keeps
+    # it from the earlier version); otherwise the message replied to.
+    refs = references or in_reply_to
+    if refs:
+        msg["References"] = refs
     msg.set_content(text, subtype="plain", charset="utf-8")
     inline = [a for a in attachments if a.cid]
     if html is not None:
