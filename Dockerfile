@@ -14,6 +14,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
  && mkdir -p /app/data && chown 10001:10001 /app/data
 
 COPY server.py oauth.py mail_compose.py mail_read.py mail_modify.py ./
+# Synology ACLs on the build context can arrive as "execute only" for others,
+# which leaves the code unreadable for the unprivileged runtime user.
+RUN chmod 0644 /app/*.py
 
 USER 10001:10001
 EXPOSE 8765
