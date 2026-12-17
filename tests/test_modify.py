@@ -85,6 +85,11 @@ class Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
+        # The kept reading connection belongs to another test's store, and
+        # refused logins of another test must not pause this one.
+        for reset in (server._pool_shutdown, server._login_reset):
+            reset()
+            self.addCleanup(reset)
 
     def log(self) -> list[dict]:
         if not server.SEND_LOG.exists():

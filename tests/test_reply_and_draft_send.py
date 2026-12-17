@@ -148,6 +148,14 @@ class Base(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         FakeSMTP.fail = False
+        # The kept reading connection would belong to another test's store,
+        # and refused logins of another test must not pause this one. Both
+        # helpers are looked up by name, since a server variant may lack them.
+        for name in ("_pool_shutdown", "_login_reset"):
+            reset = getattr(server, name, None)
+            if reset is not None:
+                reset()
+                self.addCleanup(reset)
         FakeSMTP.sent = []
 
     def parsed(self, raw: bytes) -> email.message.EmailMessage:

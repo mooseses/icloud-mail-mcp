@@ -2,6 +2,46 @@
 
 A small, self-hosted MCP server for one iCloud Mail account. It runs FastMCP over streamable HTTP at `http://127.0.0.1:8765/mcp`.
 
+## Scope
+
+### Scope of the server
+
+The server provides one owner with access to one iCloud Mail account through the Model Context Protocol, for a claude.ai custom connector or for a local MCP client. Its scope comprises the following functions:
+
+- reading folders, search results, messages, attachments and inline images, without any change to the mailbox;
+- sending messages and saving drafts, when `SEND_ENABLED=true` is set;
+- editing drafts and moving mail to the trash, when `MODIFY_ENABLED=true` is set;
+- reporting the permissions, the limits, the usage of the day and the state of the login through `account_status`.
+
+Several functions lie outside the scope of the server, and each of them would require a separate design: access to several accounts, the creation, renaming or deletion of folders, changes to flags or to the read status of a message, Bcc recipients, the iCloud calendar and contacts, and any activity in the background, since the server contacts iCloud only when a tool is called.
+
+### Scope of the December 2026 changes
+
+In December 2026, the server received two safeguards that concern the manner in which the server logs in to iCloud. The table below lists both changes and the accompanying documentation, together with the code that implements each change, the settings that each change introduces and the tests that verify each change.
+
+| Change | Code | Settings | Tests |
+|---|---|---|---|
+| 1. Pause after refused logins: after three refusals of the app-specific password in a row, counted across IMAP and SMTP, no login is attempted for fifteen minutes | `server.py`: `_login_check`, `_login_refused`, `_login_ok`, `_login_health`, `_imap_connect`, `_send_composed`, `account_status` | `AUTH_FAIL_THRESHOLD`, `AUTH_COOLDOWN_SECONDS` | `tests/test_login_pause.py` |
+| 2. One reused IMAP connection for reading | `server.py`: `_imap_read`, `_pool_take`, `_pool_clean`, `_pool_drop`, `_pool_shutdown` | `IMAP_POOL_MAX_AGE` | `tests/test_imap_pool.py` |
+| 3. Documentation: this section, the operating rules for agents and the description of the code | `README.md`, `.env.example` | none | none |
+
+The first change prevents a revoked app-specific password from producing a long series of failed logins. Apple revokes every app-specific password when the password of the Apple Account changes, and without the pause each tool call would attempt a new login with the revoked password; a series of failed logins, however, can lead Apple to lock the account for security reasons. The second change reduces the number of logins from one per tool call to approximately one per twenty minutes of activity, which corresponds more closely to the behaviour of an ordinary mail client. The reuse is deliberately limited to reading: the code paths that change the mailbox (`_append`, `_update_composed` and `_trash_locked`) continue to open a connection of their own and to log that connection out afterwards, because a reused connection must never carry the guard state of a change from one call to the next.
+
+The following items lie outside the scope of these changes and represent directions for future work:
+
+- the reuse of connections for changes to the mailbox;
+- IMAP IDLE and any other activity in the background;
+- a pause that persists across a restart of the container, since a new password becomes effective only through such a restart.
+
+### Operating rules for agents
+
+The following rules apply to every agent that works on this repository or operates the server:
+
+- Only the server container logs in to iCloud with the app-specific password. No agent logs in to the account from its own computer or cloud server, and no agent reads, prints or copies the password from `.env`.
+- When `account_status` reports the state `paused` or `failing` under `login`, no agent attempts further logins; the owner examines the app-specific password first.
+- A message is sent, a draft is saved and mail is deleted only at the explicit request of the owner for the message concerned, in accordance with the instructions of the server.
+- Changes to `.env`, to the container and to the network configuration belong to the owner.
+
 ## Tools
 
 | Tool | What it does | Annotations |
@@ -13,7 +53,7 @@ A small, self-hosted MCP server for one iCloud Mail account. It runs FastMCP ove
 | `send_email` | Sends a message through `smtp.mail.me.com:587` with STARTTLS, then APPENDs a copy to Sent. The message may contain plain text, HTML with CSS, and attachments, as described under "Composing" | destructiveHint, openWorldHint |
 | `save_draft` | Builds the same message as `send_email` and saves it to Drafts instead of sending it, so that it can be reviewed and sent from Apple Mail or iCloud.com | none of the three hints |
 | `list_outbox_files` | Lists the names and sizes of the files in the `outbox/` folder, which can be attached | readOnlyHint |
-| `account_status` | Reports what the server may do for the current connection (the granted permissions, whether sending and changes are enabled, the From address) together with the limits and the usage of the current UTC day. The tool makes no network connection and reveals nothing about the password | readOnlyHint |
+| `account_status` | Reports what the server may do for the current connection (the granted permissions, whether sending and changes are enabled, the From address) together with the limits and the usage of the current UTC day. Under `login`, the tool also reports the pause after refused logins (`ok`, `failing` or `paused`, the time at which a pause ends and the last refusal). The tool makes no network connection and reveals nothing about the password | readOnlyHint |
 | `update_draft` | Changes a draft in Drafts by UID: the recipients, the subject, the content or the attachments. The new version is saved first and the earlier version is removed afterwards, so that a failure never loses the draft. Whatever is not given is kept, including the reply threading (In-Reply-To and References), the HTML with its styling, the attachments and the inline images that the HTML still shows | destructiveHint |
 | `delete_messages` | Deletes messages by UID from one mailbox. By default, the messages are moved to the trash (`Deleted Messages`), from which they can be restored; `permanent=true` removes messages for good and is accepted only for messages that are already in the trash | destructiveHint |
 
@@ -38,6 +78,8 @@ The reading tools wrap their results in a note which states that the email conte
 - **Reading attachments.** `read_attachment` returns the content inside the same untrusted-data note as `read_message`. Messages above `MAX_MESSAGE_BYTES` (10 MB) are refused. Images above 40 million pixels, Word files whose text exceeds 20 MB when unpacked, Word files with XML entity declarations and password-protected PDFs are refused, and at most 100 PDF pages are read. One attachment is processed at a time, which keeps the memory use below about 170 MB.
 - **Reading never changes mail.** Mailboxes are opened with `EXAMINE` (read-only), and bodies are fetched only with `BODY.PEEK`; consequently, no message is marked as read.
 - **IMAP allow-list.** `GuardedIMAP` refuses every command except CAPABILITY, LOGIN, LOGOUT, NOOP, LIST, EXAMINE, SEARCH, FETCH, `UID SEARCH`, `UID FETCH` and APPEND. Consequently, DELETE, RENAME, CLOSE, CREATE and plain STORE, COPY and MOVE are never transmitted to the server. FETCH is refused unless it uses `BODY.PEEK`, and APPEND is allowed only to the Sent mailbox, when a copy of a sent message is saved, and to the Drafts mailbox, when a draft is saved.
+- **Pause after refused logins.** After `AUTH_FAIL_THRESHOLD` refused logins in a row (default 3), counted across IMAP and SMTP, the server attempts no login for `AUTH_COOLDOWN_SECONDS` (default 900, that is, fifteen minutes), and every tool that requires a login fails at once with an explanation, without contacting Apple. After the pause, the server permits one further attempt; a refusal starts the next pause immediately, whereas a successful login resets the count. Network errors, dropped connections and temporary conditions of the server (the IMAP codes `[UNAVAILABLE]`, `[INUSE]`, `[LIMIT]` and `[SERVERBUG]`, an IMAP `BAD` answer and SMTP answers of the 4xx class) are not counted, because they reveal nothing about the password. Logins occur one at a time, and each login examines the pause first; consequently, parallel tool calls never produce more refusals than `AUTH_FAIL_THRESHOLD`, and after a pause exactly one login is attempted. The state is held in memory, and recreating the container therefore ends a pause; this step is required in any case, since the server reads a new password from `.env` only at startup. A send refused during a pause or by a refused SMTP login is recorded in the send log and does not count towards the daily limit.
+- **Reused connection for reading only.** One IMAP connection is reused for reading, and for reading alone. The connection serves one caller at a time, whereas a second caller receives a separate connection without waiting; it is checked with NOOP before every reuse, with a limit of five seconds, and a connection that fails the check is closed without a LOGOUT exchange, with the result that a silently interrupted connection delays a read by a few seconds at most; and the server retains the connection only when neither guard state nor a mailbox opened for writing remains. Every change to the mailbox uses a connection of its own; consequently, the permission for a change can never pass from one call to another. The connection is replaced after `IMAP_POOL_MAX_AGE` seconds (default 1200, that is, twenty minutes) and as soon as logins are paused, and the value 0 disables the reuse. A revoked app-specific password may leave the reading connection open for at most `IMAP_POOL_MAX_AGE` seconds, while recreating the container ends the connection at once.
 - **Changes are prepared one at a time.** SELECT, EXPUNGE, `UID STORE`, `UID COPY`, `UID MOVE` and `UID EXPUNGE` are refused unless `update_draft` or `delete_messages` has prepared a change on that connection (`mail_modify.py`). Even then, SELECT is accepted only for the mailbox being changed, the UID commands only for the UIDs named in the call (no ranges and no `*`), COPY and MOVE only to the trash, and STORE only to add the `\Deleted` flag. Where the server lacks `MOVE`, the message is copied to the trash and then removed with `UID EXPUNGE`; where the server also lacks `UIDPLUS`, the plain EXPUNGE is used only if no other message in that mailbox carries `\Deleted`, and otherwise nothing is changed.
 - **Deleting:**
   - `MODIFY_ENABLED` is **false by default**.
@@ -103,6 +145,41 @@ Safety properties of the sign-in layer:
 
 The compose file checks `/healthz` every minute; this endpoint answers `ok` without authentication and reveals nothing about the account or the sign-in. A change to `.env` takes effect only when the container is recreated with `sudo docker compose up -d`, because `docker compose restart` keeps the environment of the old container.
 
+## Description of the code
+
+The server consists of five Python modules. `server.py` contains everything specific to iCloud, whereas the four helper modules (`oauth.py`, `mail_compose.py`, `mail_read.py` and `mail_modify.py`) contain no iCloud-specific code. The sections below describe each module, beginning with the module through which every request passes.
+
+### `server.py`
+
+`server.py` contains the MCP server, the IMAP and SMTP clients, and the command line for the owner. The file is organised in the following sections.
+
+1. **Configuration.** Every setting is read from the environment when the module is imported, with the defaults documented in `.env.example`. The function `_config_errors` validates the settings before the server starts, including `SEND_FROM` (`_send_from_errors`), `QUOTE_TIMEZONE`, the login pause, `IMAP_POOL_MAX_AGE` and the sign-in layer, and `main` refuses to start whenever an error is reported.
+2. **Guarded IMAP client.** `GuardedIMAP` extends `imaplib.IMAP4_SSL` and overrides `_command`, through which imaplib transmits every command. The override refuses any command outside the allow-list, permits APPEND only to the mailbox named in `_append_target`, submits SELECT, EXPUNGE and the changing UID commands to `mail_modify.guard_error`, and refuses any FETCH that does not use `BODY.PEEK`.
+3. **Login pause.** `_login_attempt` admits one login at a time, `_login_check` refuses a login while a pause is active, `_is_password_refusal` separates refusals of the password from temporary conditions of the server, `_login_refused` counts a refusal and begins a pause at the threshold, `_login_ok` resets the count after a successful login, and `_login_health` describes the state for `account_status`.
+4. **Connections.** `_imap_connect` passes the login pause, opens a TLS connection to `imap.mail.me.com:993` and logs in with the app-specific password, and `_imap_close` logs a connection out. `_imap_read` supplies the reused connection for reading under the rules described in the section on the safety design, and `_pool_shutdown`, registered with `atexit`, logs the connection out when the process ends. The readers `_search_messages_sync`, `_read_message_sync`, `_fetch_full_message`, `_fetch_for_quote`, `_check_draft_for_send` and `_fetch_draft`, as well as the tool `list_mailboxes`, use `_imap_read`, whereas `_append`, `_update_composed` and `_trash_locked` call `_imap_connect` directly.
+5. **Reading.** `_search_messages_sync` builds the SEARCH criteria and returns header summaries, newest first. `_read_message_sync` fetches one message, and `_summarize_message` extracts the headers, the body text, the attachments and the inline images; `_read_attachment_sync` passes one part of a message to `mail_read`. Every result that contains mail content is wrapped by `_wrap` together with the note that such content is untrusted.
+6. **Sending and drafts.** `_prepare_message` validates the recipients (`_validate_recipients`), the subject and the body, sanitises the HTML, adds the quoted original of a reply, resolves the attachments and builds the message with `mail_compose.build_message`. `_send_composed` enforces the daily limit under `_send_lock`, passes the login pause, submits the message to `smtp.mail.me.com:587` with STARTTLS, records the result in `data/send-log.jsonl` and saves a copy to Sent (`_append_to_sent`); for a call with `draft_uid`, `_remove_sent_draft` moves the draft to the trash afterwards. `_save_composed` stores a draft through `_append_to_drafts`.
+7. **Replies.** `_load_reply` reads the original message with `_fetch_for_quote` and passes the original to `mail_compose.quote_original` in the style `QUOTE_STYLE`, with the time zone `QUOTE_TIMEZONE`.
+8. **Changes.** `_update_composed` stores the new version of a draft with APPEND and removes the earlier version only when its Message-ID is unchanged. `_trash_locked` moves messages to the trash, or removes messages for good when they already reside there, after `mail_modify.prepare` has granted exactly that change.
+9. **MCP server.** `FastMCP` serves stateless JSON responses on `/mcp`. The reading tools and `account_status` are always registered, `send_email` and `save_draft` only with `SEND_ENABLED`, and `update_draft` and `delete_messages` only with `MODIFY_ENABLED`. `_run` executes the synchronous work in a worker thread and converts IMAP and network errors into `ToolError` messages for the client. `HostCheckMiddleware` answers a request with an unknown `Host` header with the status 421, and `/healthz` serves the container healthcheck.
+10. **Command line.** `main` starts the server with uvicorn, and the command `hash-password` produces the scrypt hash of the owner passphrase for `OWNER_PASSWORD_HASH`.
+
+### `oauth.py`
+
+The module implements the sign-in layer for claude.ai custom connectors as an OAuth 2.0 authorisation server, `OwnerOAuthProvider`. Clients register dynamically, within a limit per hour, and every authorisation passes through an owner page at `/login`, where the owner enters a passphrase, which is verified against an scrypt hash (`hash_passphrase`, `verify_passphrase`), and ticks the optional permissions `mail.send` and `mail.modify`. Failed attempts are counted per address (`client_source`, together with `OAUTH_TRUSTED_PROXIES`) and lead to the lockout described in the section on the sign-in layer. Clients, codes and tokens are stored in `data/oauth-state.json`, and every sign-in is recorded in `data/auth-log.jsonl`.
+
+### `mail_compose.py`
+
+The module builds outgoing messages. `resolve_attachments` converts the attachment requests of a tool call into `ResolvedAttachment` objects from text, from base64 content, from a file in `outbox/` or from a part of a received message, and refuses executable file types (`BLOCKED_EXTENSIONS`) as well as files beyond the limits. `sanitize_html` removes scripts, forms, frames and event handlers, `build_html` wraps the HTML with an optional style sheet, and `html_to_text` produces the plain-text alternative. `build_message` assembles the MIME structure, with `multipart/alternative` for the text and HTML versions, `multipart/related` for inline images and `multipart/mixed` for attachments. For replies, `quote_original` produces a `ReplyQuote` in the Apple or the Outlook style, retains the inline images of the original with their Content-ID, limits the style rules of the original to the quote (`scope_css`) and derives the plain-text quote from the HTML (`quote_text_from_html`); `add_quote` places the quote below the new content.
+
+### `mail_read.py`
+
+The module returns the content of one attachment or inline image. `select_part` chooses the part by index, file name or Content-ID, and `read_part` converts the part according to its type: images are reduced to at most 1568 pixels per edge (`prepare_image`), PDF files are returned as text with page images for scanned pages (`pdf_content`), Word documents as text (`docx_text`), and text formats as text up to the requested length. `inline_image_summary` lists the images that an HTML body displays.
+
+### `mail_modify.py`
+
+The module contains the guard and the operations for changes to the mailbox. `prepare` and `release` grant and withdraw the permission for exactly one change on one connection, and `guard_error` decides, for every changing command, whether that permission covers the command. `remove_for_good` and `move_to` perform the changes with `UID EXPUNGE`, `MOVE` or the guarded fallbacks, `fetch_summaries` and `find_by_message_id` read the information that the checks require, and `read_draft` and `inline_used` extract the parts of a draft that `update_draft` retains.
+
 ## Testing without credentials
 
 ```sh
@@ -121,6 +198,10 @@ python -m unittest discover -s tests
 ```
 
 `tests/test_reply_and_draft_send.py` covers both quote styles, the threading headers and the position of the quote, the report of left-out inline images, and sending a draft: moved to the trash after a successful send, kept after a failed one, and refused before sending when changes are off, the permission is missing or the UID does not exist.
+
+`tests/test_login_pause.py` verifies the pause after refused logins. The tests confirm that the third refused IMAP login begins a pause, after which no login reaches the server; that dropped connections and temporary conditions of the server, on IMAP and on SMTP, are not counted; that parallel tool calls never produce more refusals than the threshold and that exactly one login follows a pause; that a successful login resets the count; that one attempt follows the pause, and that a refusal at that moment begins the next pause at once; that IMAP and SMTP refusals are counted together; that a send during a pause never opens an SMTP connection and does not count towards the daily limit; and that `account_status` reports the pause without revealing the password.
+
+`tests/test_imap_pool.py` verifies the reused reading connection. The tests confirm that successive reads use a single connection, on which mailboxes are opened with EXAMINE alone, and that changes to the mailbox use a connection of their own, which is logged out afterwards. Furthermore, the tests verify that a connection with guard state, with a mailbox opened for writing or with an error during the call is logged out instead of being retained; that every reuse is preceded by NOOP with a short limit, after which the original timeout returns, and that an unusable connection is closed without LOGOUT and replaced before use; that a connection is replaced after its maximum age and when logins are paused; that a second reader receives a separate connection without waiting; the setting `IMAP_POOL_MAX_AGE=0`; and the logout when the server stops.
 
 ## Files
 
