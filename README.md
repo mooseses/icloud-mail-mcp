@@ -30,6 +30,8 @@ The reading tools wrap their results in a note which states that the email conte
 - **Drafts.** `save_draft` never contacts the SMTP server and does not count towards `MAX_SENDS_PER_DAY`; it has its own daily limit, `MAX_DRAFTS_PER_DAY` (default 50). Every recipient rule applies to drafts as well.
 - **Editing drafts.** `update_draft` builds the new version with the same rules and limits as `save_draft`, and each update counts as one draft for the day. Because IMAP cannot change a stored message, the new version receives a new UID, which the tool returns as `new_uid`. Before the earlier version is removed, the tool confirms that its Message-ID is unchanged; if the draft was changed elsewhere in the meantime, the earlier version is left in place and the result carries a warning.
 - **From address.** `SEND_FROM` may name another address of the same account, such as an iCloud alias or a custom-domain address, as a bare address without a display name. When it is empty, `ICLOUD_ADDRESS` is used.
+- **Replying with the quoted original.** `send_email`, `save_draft` and `update_draft` accept `reply_to_uid` (with `reply_to_mailbox`, default `INBOX`). The server reads that message read-only, sets `In-Reply-To` to its Message-ID and `References` to its thread, and places the quoted original below the new content in the manner of Apple Mail: the line "On <date>, <name> <<address>> wrote:" followed by the original in `<blockquote type="cite">` in the HTML part, and with "> " before every line in the plain-text part. The date keeps the time zone of the original's Date header. The original's scripts and document head are removed, and images that it shows from its own parts (`cid:`) are left out, because the reply does not carry them; the result reports their number as `quoted_original.inline_images_omitted`, together with a `quote_note`. A very long original is shortened. `in_reply_to` alone still threads a message without a quote, and both may be given only when they name the same message.
+- **Sending a draft.** `send_email` accepts `draft_uid` (with `draft_mailbox`, by default the Drafts mailbox). The message is built from the parameters of the call, and after a successful send the draft is moved to the trash in the same manner as by `delete_messages`, including the daily limit. Before anything is sent, the server requires `MODIFY_ENABLED=true` and, under the sign-in layer, the `mail.modify` permission, and confirms that the draft exists outside the trash; otherwise the call is refused and nothing is sent. When sending fails, the draft is kept. When sending succeeds but the draft cannot be moved, for instance because it was changed elsewhere in the meantime, the result reports `status: sent` with `draft_removed: false` and the reason in `draft_remove_error`; otherwise it reports `draft_removed: true` and `uid_in_trash`.
 
 ## Safety design
 
@@ -117,6 +119,8 @@ The unit tests need no Docker and no credentials; they run the tools against an 
 pip install -r requirements.txt
 python -m unittest discover -s tests
 ```
+
+`tests/test_reply_and_draft_send.py` covers both quote styles, the threading headers and the position of the quote, the report of left-out inline images, and sending a draft: moved to the trash after a successful send, kept after a failed one, and refused before sending when changes are off, the permission is missing or the UID does not exist.
 
 ## Files
 

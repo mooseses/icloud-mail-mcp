@@ -11,10 +11,14 @@ import base64
 import binascii
 import email
 import email.policy
+import html as _html
 import mimetypes
 import os
 import re
+from dataclasses import dataclass
+from datetime import datetime, tzinfo
 from email.message import EmailMessage
+from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -455,3 +459,197 @@ def build_message(*, from_addr: str, to: list[str], cc: list[str], subject: str,
     if "Bcc" in msg:
         raise ComposeError("Bcc is not supported")
     return msg
+
+
+
+# --------------------------------------------------------------------------
+# Replies: threading headers and the quoted original
+# --------------------------------------------------------------------------
+
+QUOTE_MAX_CHARS = 200_000
+_MSGID_TOKEN = re.compile(r"<[^<>\s]+>")
+_MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December"]
+_DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+@dataclass
+class ReplyQuote:
+    """What a reply takes from the message it answers."""
+    message_id: str | None          # becomes In-Reply-To
+    references: str | None          # the thread, ending with message_id
+    subject: str
+    text: str                       # quote block for the plain-text part
+    html: str                       # quote block for the HTML part
+    inline_images_omitted: int
+    truncated: bool
+
+
+def _part_text(part: email.message.Message) -> str:
+    try:
+        return part.get_content()
+    except Exception:
+        payload = part.get_payload(decode=True) or b""
+        return payload.decode(part.get_content_charset() or "utf-8", "replace")
+
+
+def _thread_ids(*values: str | None, limit: int = 50) -> list[str]:
+    seen: list[str] = []
+    for value in values:
+        for mid in _MSGID_TOKEN.findall(value or ""):
+            if mid in seen:
+                seen.remove(mid)
+            seen.append(mid)
+    return seen[-limit:]
+
+
+def _people(values: list[str]) -> list[tuple[str, str]]:
+    return [(name.strip(), addr.strip()) for name, addr in getaddresses(values) if addr.strip()]
+
+
+def _person(name: str, addr: str) -> str:
+    return f"{name} <{addr}>" if name and name != addr else addr
+
+
+def _clock(dt: datetime) -> str:
+    hour = dt.hour % 12 or 12
+    return f"{hour}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def _date_outlook(dt: datetime) -> str:
+    # Outlook: "Wednesday, December 16, 2026 3:45 PM"
+    return f"{_DAYS_LONG[dt.weekday()]}, {_MONTHS_LONG[dt.month - 1]} {dt.day}, {dt.year} {_clock(dt)}"
+
+
+def _date_apple(dt: datetime) -> str:
+    # Apple Mail: "Dec 16, 2026, at 3:45 PM"
+    return f"{_MONTHS_LONG[dt.month - 1][:3]} {dt.day}, {dt.year}, at {_clock(dt)}"
+
+
+def _body_inner(html: str) -> str:
+    """The content of <body>, without the document around it (head, styles)."""
+    m = re.search(r"<body[^>]*>(.*?)(?:</body\s*>|\Z)", html, re.I | re.S)
+    if m:
+        return m.group(1)
+    html = re.sub(r"<head[^>]*>.*?</head\s*>", "", html, flags=re.I | re.S)
+    return re.sub(r"</?(?:html|body)[^>]*>|<!doctype[^>]*>", "", html, flags=re.I)
+
+
+_CID_IMG = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"']?)\s*cid:[^\"'>\s]*\1[^>]*>", re.I)
+
+
+def text_to_html(text: str) -> str:
+    """Plain text as HTML lines (escaped), one <div> per line."""
+    lines = text.splitlines() or [""]
+    return "\n".join(f"<div>{_html.escape(line) or '<br>'}</div>" for line in lines)
+
+
+def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
+                   max_chars: int = QUOTE_MAX_CHARS) -> ReplyQuote:
+    """Threading headers and a quote block for a reply to the message ``raw``.
+
+    style "outlook": a rule, then From/Sent/To/Cc/Subject lines, then the
+    original (as Outlook on the web and Windows write it). style "apple":
+    "On <date>, <name> <<address>> wrote:" and the original in
+    <blockquote type="cite">, with "> " before each line in plain text (as
+    Apple Mail writes it). Dates are shown in ``tz``, or in the original's
+    own offset when tz is None. Images that the original shows from its own
+    parts (cid:) are left out, because the reply does not carry them."""
+    if style not in ("outlook", "apple"):
+        raise ComposeError(f"Unknown quote style {style!r}")
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+
+    mid = str(msg.get("Message-ID", "")).strip()
+    mid_ok = bool(re.fullmatch(r"<[^<>\s]+>", mid))
+    refs = _thread_ids(str(msg.get("References", "")) or str(msg.get("In-Reply-To", "")),
+                       mid if mid_ok else None)
+
+    skip = {id(p) for p in attachment_parts(msg)}
+    plain_part = html_part = None
+    for part in msg.walk():
+        if part.is_multipart() or id(part) in skip:
+            continue
+        ctype = part.get_content_type()
+        if ctype == "text/plain" and plain_part is None:
+            plain_part = part
+        elif ctype == "text/html" and html_part is None:
+            html_part = part
+    orig_html = _part_text(html_part) if html_part is not None else None
+    if plain_part is not None:
+        orig_text = _part_text(plain_part)
+    elif orig_html is not None:
+        orig_text = html_to_text(orig_html)
+    else:
+        orig_text = ""
+    orig_text = orig_text.replace("\r\n", "\n").strip("\n")
+
+    truncated = False
+    if len(orig_text) > max_chars:
+        orig_text = orig_text[:max_chars].rstrip() + "\n[...]"
+        truncated = True
+    omitted = 0
+    if orig_html is not None:
+        inner = sanitize_html(_body_inner(orig_html))[0]
+        cids = {m.group(0) for m in _CID_IMG.finditer(inner)}
+        omitted = len(cids)
+        inner = _CID_IMG.sub("", inner)
+        if len(inner) > max_chars:
+            inner = text_to_html(orig_text)
+            truncated = True
+    else:
+        inner = text_to_html(orig_text)
+
+    sender = _people([str(v) for v in msg.get_all("From", [])])
+    to = _people([str(v) for v in msg.get_all("To", [])])
+    cc = _people([str(v) for v in msg.get_all("Cc", [])])
+    subject = str(msg.get("Subject", ""))
+    raw_date = str(msg.get("Date", "")).strip()
+    try:
+        dt = parsedate_to_datetime(raw_date) if raw_date else None
+        if dt is not None and tz is not None and dt.tzinfo is not None:
+            dt = dt.astimezone(tz)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        dt = None
+    esc = _html.escape
+
+    if style == "outlook":
+        when = _date_outlook(dt) if dt else raw_date
+        fields = [("From", "; ".join(_person(*p) for p in sender)), ("Sent", when),
+                  ("To", "; ".join(_person(*p) for p in to))]
+        if cc:
+            fields.append(("Cc", "; ".join(_person(*p) for p in cc)))
+        fields.append(("Subject", subject))
+        text = ("________________________________\n"
+                + "\n".join(f"{k}: {v}" for k, v in fields) + "\n\n" + orig_text)
+        head = "<br>\n".join(f"<b>{k}:</b> {esc(v)}" for k, v in fields)
+        html = ('<hr style="display:inline-block;width:98%" tabindex="-1">\n'
+                '<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" '
+                f'style="font-size:11pt" color="#000000">{head}</font>\n<div>&nbsp;</div></div>\n'
+                f"<div>{inner}</div>")
+    else:
+        when = _date_apple(dt) if dt else raw_date
+        who = _person(*sender[0]) if sender else "(unknown sender)"
+        line = f"On {when}, {who} wrote:" if when else f"{who} wrote:"
+        quoted = "\n".join((">" + (" " + l if l and not l.startswith(">") else l))
+                           for l in (orig_text.split("\n") if orig_text else [""]))
+        text = f"{line}\n\n{quoted}"
+        html = (f"<div><br></div>\n<div>{esc(line)}</div>\n"
+                f'<blockquote type="cite">{inner}</blockquote>')
+
+    return ReplyQuote(message_id=mid if mid_ok else None,
+                      references=" ".join(refs) if refs else None, subject=subject,
+                      text=text, html=html, inline_images_omitted=omitted, truncated=truncated)
+
+
+def add_quote(text: str, html: str | None, quote: ReplyQuote) -> tuple[str, str]:
+    """The new text and HTML with the quote below the new content."""
+    new_text = (text.rstrip() + "\n\n" + quote.text) if text.strip() else quote.text
+    base = html if html is not None else build_html(text_to_html(text), None)
+    m = None
+    for m in re.finditer(r"</body\s*>", base, re.I):
+        pass
+    if m:
+        new_html = base[:m.start()] + quote.html + "\n" + base[m.start():]
+    else:
+        new_html = base + "\n" + quote.html
+    return new_text, new_html

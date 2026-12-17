@@ -45,10 +45,13 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from mail_compose import (
     Attachment,
     ComposeError,
+    ReplyQuote,
+    add_quote,
     attachment_parts,
     build_html,
     build_message,
     html_to_text,
+    quote_original,
     resolve_attachments,
     sanitize_html,
 )
@@ -760,10 +763,61 @@ def _append_to_drafts(msg_bytes: bytes) -> str:
     return _append(msg_bytes, _find_drafts_mailbox, "(\\Draft \\Seen)")
 
 
+# --------------------------------------------------------------------------
+# Replies (reply_to_uid): threading headers and the quoted original
+# --------------------------------------------------------------------------
+
+QUOTE_STYLE = "apple"
+
+
+def _fetch_for_quote(mailbox: str, uid: int) -> bytes:
+    """The message replied to, read-only (EXAMINE + BODY.PEEK). Messages above
+    MAX_MESSAGE_BYTES are fetched partially, which is enough for their text."""
+    conn = _imap_connect()
+    try:
+        _examine(conn, mailbox)
+        typ, data = conn.uid("FETCH", str(uid), "(UID RFC822.SIZE)")
+        if typ != "OK" or not data or data[0] is None:
+            raise ToolError(f"Message UID {uid} not found in {mailbox!r}")
+        meta = data[0].decode(errors="replace") if isinstance(data[0], bytes) else str(data[0])
+        m_size = re.search(r"RFC822\.SIZE (\d+)", meta)
+        partial = bool(m_size) and int(m_size.group(1)) > MAX_MESSAGE_BYTES
+        section = f"BODY.PEEK[]<0.{MAX_MESSAGE_BYTES}>" if partial else "BODY.PEEK[]"
+        typ, data = conn.uid("FETCH", str(uid), f"(UID {section})")
+        raw = next((it[1] for it in data or [] if isinstance(it, tuple)), None)
+        if typ != "OK" or raw is None:
+            raise ToolError(f"Message UID {uid} not found in {mailbox!r}")
+        return raw
+    finally:
+        _imap_close(conn)
+
+
+def _load_reply(uid: int | None, mailbox: str | None) -> ReplyQuote | None:
+    if uid is None:
+        return None
+    uid = int(uid)
+    if uid <= 0:
+        raise ToolError("reply_to_uid must be a positive integer")
+    mailbox = mailbox or "INBOX"
+    raw = _fetch_for_quote(mailbox, uid)
+    try:
+        # None: dates keep the original's own UTC offset.
+        return quote_original(raw, QUOTE_STYLE, None)
+    except ComposeError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def _reply_result(result: dict[str, Any], uid: int | None, mailbox: str | None) -> dict[str, Any]:
+    if uid is not None and isinstance(result.get("quoted_original"), dict):
+        result["quoted_original"].update({"uid": int(uid), "mailbox": mailbox or "INBOX"})
+    return result
+
+
 def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | None,
                      in_reply_to: str | None, html_body: str | None, css: str | None,
                      attachments: list[Attachment] | None, *, references: str | None = None,
-                     html_ready: str | None = None, kept: list | None = None):
+                     html_ready: str | None = None, kept: list | None = None,
+                     reply: ReplyQuote | None = None):
     """Validate everything and build the message; nothing is sent here.
 
     update_draft passes ``html_ready`` (the earlier version's HTML, kept as it
@@ -792,6 +846,11 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
         in_reply_to = in_reply_to.strip()
         if not re.fullmatch(r"<[^<>\s]+>", in_reply_to):
             raise ToolError("in_reply_to must look like <message-id@host>")
+    if reply is not None:
+        if in_reply_to and reply.message_id and in_reply_to != reply.message_id:
+            raise ToolError("in_reply_to and reply_to_uid name different messages; give only one")
+        in_reply_to = reply.message_id or in_reply_to
+        references = reply.references or references
     body = body or ""
     if len(body) > MAX_SEND_BODY_CHARS:
         raise ToolError("Body too long")
@@ -818,6 +877,13 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
             body = html_to_text(html)  # plain-text alternative for clients without HTML
     if not body.strip() and not html:
         raise ToolError("Give a body (plain text) or an html_body")
+    quoted = None
+    if reply is not None:
+        # The quote goes below the new content, in the text and in the HTML part.
+        body, html = add_quote(body, html, reply)
+        quoted = {"style": QUOTE_STYLE, "in_reply_to": reply.message_id,
+                  "inline_images_omitted": reply.inline_images_omitted,
+                  "truncated": reply.truncated}
 
     try:
         resolved = list(kept or []) + resolve_attachments(
@@ -846,6 +912,18 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
     }
     info = {"html": html is not None, "html_removed": removed,
             "attachments": [a.summary() for a in resolved]}
+    if quoted is not None:
+        info["quoted_original"] = quoted
+        notes = []
+        if reply.inline_images_omitted:
+            notes.append(f"{reply.inline_images_omitted} inline image(s) shown in the original "
+                         "were left out of the quote")
+        if reply.truncated:
+            notes.append("the quoted original was shortened")
+        if not reply.message_id:
+            notes.append("the original has no Message-ID, so the reply is not threaded")
+        if notes:
+            info["quote_note"] = "; ".join(notes).capitalize() + "."
     return msg, to_addrs, cc_addrs, all_rcpts, base_log, info
 
 
@@ -859,16 +937,31 @@ def _check_attachment_totals(resolved: list) -> None:
 
 def _send_email_sync(to: list[str], subject: str, body: str, cc: list[str] | None,
                      in_reply_to: str | None, html_body: str | None = None, css: str | None = None,
-                     attachments: list[Attachment] | None = None) -> dict[str, Any]:
+                     attachments: list[Attachment] | None = None, *,
+                     reply_to_uid: int | None = None, reply_to_mailbox: str | None = "INBOX",
+                     draft_uid: int | None = None,
+                     draft_mailbox: str | None = None) -> dict[str, Any]:
     if not SEND_ENABLED:
         raise ToolError("Sending is disabled (SEND_ENABLED=false)")
+    draft = None
+    if draft_uid is not None:
+        # Checked before anything is sent: the draft must exist and be removable.
+        if not MODIFY_ENABLED:
+            raise ToolError("draft_uid moves the draft to the trash after sending, which needs "
+                            "MODIFY_ENABLED=true; nothing was sent")
+        draft = _check_draft_for_send(draft_uid, draft_mailbox)
     with _compose_lock:
-        return _send_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments)
+        reply = _load_reply(reply_to_uid, reply_to_mailbox)
+        result = _send_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments,
+                                reply=reply, draft=draft)
+    return _reply_result(result, reply_to_uid, reply_to_mailbox)
 
 
-def _send_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments) -> dict[str, Any]:
+def _send_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments, *,
+                   reply: ReplyQuote | None = None,
+                   draft: dict[str, Any] | None = None) -> dict[str, Any]:
     msg, to_addrs, cc_addrs, all_rcpts, base_log, info = _prepare_message(
-        to, subject, body, cc, in_reply_to, html_body, css, attachments)
+        to, subject, body, cc, in_reply_to, html_body, css, attachments, reply=reply)
     # Serialise once and reuse the bytes for SMTP and for the copy in Sent:
     # with attachments, every extra copy costs as much memory as the message.
     raw = msg.as_bytes()
@@ -917,7 +1010,62 @@ def _send_composed(to, subject, body, cc, in_reply_to, html_body, css, attachmen
             result["save_error"] = f"{type(exc).__name__}: {exc}"
             _log_send({"message_id": message_id, "status": "append_failed",
                        "error": type(exc).__name__, "counted": False})
+    if draft is not None:
+        result.update(_remove_sent_draft(draft))
     return result
+
+
+def _check_draft_for_send(draft_uid: int, mailbox: str | None) -> dict[str, Any]:
+    """Before sending with draft_uid: the draft exists and can go to the trash."""
+    try:
+        uid = check_uids([draft_uid], 1)[0]
+    except ModifyError as exc:
+        raise ToolError(f"draft_uid: {exc}; nothing was sent") from None
+    if _today_delete_count() + 1 > MAX_DELETES_PER_DAY:
+        raise ToolError(f"Daily delete limit reached ({MAX_DELETES_PER_DAY} per UTC day), so the "
+                        "draft could not be removed after sending; nothing was sent")
+    conn = _imap_connect()
+    try:
+        boxes = _list_mailboxes(conn)
+        box = mailbox or _find_drafts_mailbox(conn)
+        if not any(b["name"] == box for b in boxes):
+            raise ToolError(f"Unknown mailbox {box!r}; see list_mailboxes. Nothing was sent")
+        try:
+            trash = find_trash(boxes, TRASH_MAILBOX)
+        except ModifyError as exc:
+            raise ToolError(f"{exc}; nothing was sent") from None
+        if box == trash:
+            raise ToolError(f"draft_uid names a message in {trash!r}; nothing was sent")
+        _examine(conn, box)
+        try:
+            found = fetch_summaries(conn, [uid])
+        except ModifyError as exc:
+            raise ToolError(f"{exc}; nothing was sent") from None
+    finally:
+        _imap_close(conn)
+    if uid not in found:
+        raise ToolError(f"Draft UID {uid} not found in {box!r}; nothing was sent")
+    return {"uid": uid, "mailbox": box, "message_id": found[uid]["message_id"]}
+
+
+def _remove_sent_draft(draft: dict[str, Any]) -> dict[str, Any]:
+    """After a successful send: move the draft to the trash, as delete_messages
+    does. A failure here is reported, not raised, because the mail was sent."""
+    uid, box = draft["uid"], draft["mailbox"]
+    try:
+        with _send_lock:
+            done = _trash_locked([uid], box, False,
+                                 expect={uid: draft["message_id"]} if draft["message_id"] else None)
+        return {"draft_removed": True, "draft_uid": uid, "draft_mailbox": box,
+                "trash": done["trash"], "uid_in_trash": done["new_uids"].get(uid)}
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, (ToolError, ModifyError)) else \
+            f"{type(exc).__name__}: {exc}"
+        _log_send({"status": "draft_remove_failed", "mailbox": box, "uid": uid,
+                   "error": reason[:300], "counted": False})
+        return {"draft_removed": False, "draft_uid": uid, "draft_mailbox": box,
+                "draft_remove_error": reason}
+
 
 
 def _today_draft_count() -> int:
@@ -957,16 +1105,22 @@ def _today_delete_count() -> int:
 
 def _save_draft_sync(to: list[str], subject: str, body: str, cc: list[str] | None,
                      in_reply_to: str | None, html_body: str | None, css: str | None,
-                     attachments: list[Attachment] | None) -> dict[str, Any]:
+                     attachments: list[Attachment] | None, *,
+                     reply_to_uid: int | None = None,
+                     reply_to_mailbox: str | None = "INBOX") -> dict[str, Any]:
     if not SEND_ENABLED:
         raise ToolError("Drafts are disabled together with sending (SEND_ENABLED=false)")
     with _compose_lock:
-        return _save_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments)
+        reply = _load_reply(reply_to_uid, reply_to_mailbox)
+        result = _save_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments,
+                                reply=reply)
+    return _reply_result(result, reply_to_uid, reply_to_mailbox)
 
 
-def _save_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments) -> dict[str, Any]:
+def _save_composed(to, subject, body, cc, in_reply_to, html_body, css, attachments, *,
+                   reply: ReplyQuote | None = None) -> dict[str, Any]:
     msg, to_addrs, cc_addrs, _, base_log, info = _prepare_message(
-        to, subject, body, cc, in_reply_to, html_body, css, attachments)
+        to, subject, body, cc, in_reply_to, html_body, css, attachments, reply=reply)
     with _send_lock:
         if _today_draft_count() >= MAX_DRAFTS_PER_DAY:
             raise ToolError(f"Daily draft limit reached ({MAX_DRAFTS_PER_DAY} per UTC day)")
@@ -1016,16 +1170,19 @@ def _fetch_draft(mailbox: str | None, uid: int) -> tuple[str, bytes, list[str]]:
 def _update_draft_sync(uid: int, to: list[str] | None, subject: str | None, body: str | None,
                        cc: list[str] | None, html_body: str | None, css: str | None,
                        attachments: list[Attachment] | None, keep_attachments: bool,
-                       mailbox: str | None) -> dict[str, Any]:
+                       mailbox: str | None, *, reply_to_uid: int | None = None,
+                       reply_to_mailbox: str | None = "INBOX") -> dict[str, Any]:
     if not MODIFY_ENABLED:
         raise ToolError("Editing drafts is disabled (MODIFY_ENABLED=false)")
     with _compose_lock:
-        return _update_composed(uid, to, subject, body, cc, html_body, css, attachments,
-                                keep_attachments, mailbox)
+        reply = _load_reply(reply_to_uid, reply_to_mailbox)
+        result = _update_composed(uid, to, subject, body, cc, html_body, css, attachments,
+                                  keep_attachments, mailbox, reply=reply)
+    return _reply_result(result, reply_to_uid, reply_to_mailbox)
 
 
 def _update_composed(uid, to, subject, body, cc, html_body, css, attachments,
-                     keep_attachments, mailbox) -> dict[str, Any]:
+                     keep_attachments, mailbox, *, reply: ReplyQuote | None = None) -> dict[str, Any]:
     uid = int(uid)
     drafts, raw, _flags = _fetch_draft(mailbox, uid)
     old = read_draft(raw)
@@ -1041,13 +1198,14 @@ def _update_composed(uid, to, subject, body, cc, html_body, css, attachments,
         subject if subject is not None else old.subject,
         (body or "") if new_content else old.text,
         list(cc) if cc is not None else old.cc,
-        old.in_reply_to,
+        None if reply is not None else old.in_reply_to,
         html_body if new_content else None,
         css if new_content else None,
         attachments,
         references=old.references,
         html_ready=None if new_content else old.html,
         kept=kept,
+        reply=reply,
     )
     new_id = msg["Message-ID"]
 
@@ -1110,6 +1268,70 @@ def _update_composed(uid, to, subject, body, cc, html_body, css, attachments,
     return result
 
 
+def _trash_locked(uids: list[int], mailbox: str, permanent: bool,
+                  expect: dict[int, str] | None = None) -> dict[str, Any]:
+    """Move UIDs to the trash (or, already there and permanent, remove them).
+    The caller holds _send_lock. ``expect`` maps a UID to the Message-ID it must
+    still have; otherwise nothing is changed."""
+    done_today = _today_delete_count()
+    if done_today + len(uids) > MAX_DELETES_PER_DAY:
+        raise ToolError(f"Daily delete limit reached ({done_today} of {MAX_DELETES_PER_DAY} "
+                        "messages per UTC day used); nothing was deleted")
+    conn = _imap_connect()
+    try:
+        caps = capabilities(conn)
+        boxes = _list_mailboxes(conn)
+        if not any(b["name"] == mailbox for b in boxes):
+            raise ToolError(f"Unknown mailbox {mailbox!r}; see list_mailboxes")
+        try:
+            trash = find_trash(boxes, TRASH_MAILBOX)
+        except ModifyError as exc:
+            raise ToolError(str(exc)) from None
+        in_trash = mailbox == trash
+        if permanent and not in_trash:
+            raise ToolError(f"permanent=true works only for messages already in {trash!r}; "
+                            "delete them without it first, which moves them there")
+        if in_trash and not permanent:
+            raise ToolError(f"These messages are already in {trash!r}. To remove them for "
+                            "good, call delete_messages again with permanent=true")
+        src = _mailbox_arg(mailbox)
+        dest = None if in_trash else _mailbox_arg(trash)
+        prepare(conn, src, uids, dest)
+        try:
+            typ, _ = conn.select(src)
+            if typ != "OK":
+                raise ToolError(f"Cannot open mailbox {mailbox!r} for changes")
+            found = fetch_summaries(conn, uids)
+            missing = [u for u in uids if u not in found]
+            if missing:
+                raise ToolError(f"Not found in {mailbox!r}: UID {', '.join(map(str, missing))}; "
+                                "nothing was deleted")
+            changed = [u for u, mid in (expect or {}).items()
+                       if u in found and found[u]["message_id"] != mid]
+            if changed:
+                raise ToolError(f"UID {', '.join(map(str, changed))} in {mailbox!r} is no longer "
+                                "the same message; nothing was deleted")
+            if in_trash:
+                remove_for_good(conn, uids, caps)
+                new_uids: dict[int, int] = {}
+            else:
+                new_uids = move_to(conn, uids, dest, caps)
+        except ModifyError as exc:
+            raise ToolError(str(exc)) from None
+        finally:
+            release(conn)
+    finally:
+        _imap_close(conn)
+    status = "deleted_permanently" if in_trash else "moved_to_trash"
+    summary = [{"uid": u, "subject": found[u]["subject"], "from": found[u]["from"],
+                "message_id": found[u]["message_id"],
+                **({"uid_in_trash": new_uids[u]} if u in new_uids else {})} for u in uids]
+    _log_send({"status": status, "mailbox": mailbox, "trash": trash, "count": len(uids),
+               "messages": summary, "counted": False})
+    return {"status": status, "trash": trash, "in_trash": in_trash, "summary": summary,
+            "new_uids": new_uids, "done_today": done_today}
+
+
 def _delete_messages_sync(uids: list[int], mailbox: str, permanent: bool) -> dict[str, Any]:
     if not MODIFY_ENABLED:
         raise ToolError("Deleting mail is disabled (MODIFY_ENABLED=false)")
@@ -1118,67 +1340,19 @@ def _delete_messages_sync(uids: list[int], mailbox: str, permanent: bool) -> dic
     except ModifyError as exc:
         raise ToolError(str(exc)) from None
     with _send_lock:
-        done_today = _today_delete_count()
-        if done_today + len(uids) > MAX_DELETES_PER_DAY:
-            raise ToolError(f"Daily delete limit reached ({done_today} of {MAX_DELETES_PER_DAY} "
-                            "messages per UTC day used); nothing was deleted")
-        conn = _imap_connect()
-        try:
-            caps = capabilities(conn)
-            boxes = _list_mailboxes(conn)
-            if not any(b["name"] == mailbox for b in boxes):
-                raise ToolError(f"Unknown mailbox {mailbox!r}; see list_mailboxes")
-            try:
-                trash = find_trash(boxes, TRASH_MAILBOX)
-            except ModifyError as exc:
-                raise ToolError(str(exc)) from None
-            in_trash = mailbox == trash
-            if permanent and not in_trash:
-                raise ToolError(f"permanent=true works only for messages already in {trash!r}; "
-                                "delete them without it first, which moves them there")
-            if in_trash and not permanent:
-                raise ToolError(f"These messages are already in {trash!r}. To remove them for "
-                                "good, call delete_messages again with permanent=true")
-            src = _mailbox_arg(mailbox)
-            dest = None if in_trash else _mailbox_arg(trash)
-            prepare(conn, src, uids, dest)
-            try:
-                typ, _ = conn.select(src)
-                if typ != "OK":
-                    raise ToolError(f"Cannot open mailbox {mailbox!r} for changes")
-                found = fetch_summaries(conn, uids)
-                missing = [u for u in uids if u not in found]
-                if missing:
-                    raise ToolError(f"Not found in {mailbox!r}: UID {', '.join(map(str, missing))}; "
-                                    "nothing was deleted")
-                if in_trash:
-                    remove_for_good(conn, uids, caps)
-                    new_uids: dict[int, int] = {}
-                else:
-                    new_uids = move_to(conn, uids, dest, caps)
-            except ModifyError as exc:
-                raise ToolError(str(exc)) from None
-            finally:
-                release(conn)
-        finally:
-            _imap_close(conn)
-        status = "deleted_permanently" if in_trash else "moved_to_trash"
-        summary = [{"uid": u, "subject": found[u]["subject"], "from": found[u]["from"],
-                    "message_id": found[u]["message_id"],
-                    **({"uid_in_trash": new_uids[u]} if u in new_uids else {})} for u in uids]
-        _log_send({"status": status, "mailbox": mailbox, "trash": trash, "count": len(uids),
-                   "messages": summary, "counted": False})
+        done = _trash_locked(uids, mailbox, permanent)
+    trash = done["trash"]
     return {
-        "status": status,
+        "status": done["status"],
         "mailbox": mailbox,
         "trash": trash,
         "count": len(uids),
-        "deletes_today": done_today + len(uids),
+        "deletes_today": done["done_today"] + len(uids),
         "max_deletes_per_day": MAX_DELETES_PER_DAY,
-        "note": ("Removed for good; this cannot be undone." if in_trash else
+        "note": ("Removed for good; this cannot be undone." if done["in_trash"] else
                  f"Moved to {trash!r}; they can be restored from there in Apple Mail or iCloud.com."),
         # Subjects and senders come from the messages themselves.
-        "messages": _wrap(summary),
+        "messages": _wrap(done["summary"]),
     }
 
 
@@ -1437,6 +1611,10 @@ async def send_email(
     html_body: str | None = None,
     css: str | None = None,
     attachments: list[Attachment] | None = None,
+    reply_to_uid: int | None = None,
+    reply_to_mailbox: str = "INBOX",
+    draft_uid: int | None = None,
+    draft_mailbox: str | None = None,
 ) -> dict:
     """Send an email from the account's own address.
 
@@ -1456,14 +1634,33 @@ async def send_email(
       with inline_cid can be shown in the HTML as <img src="cid:ID">.
       Executable file types are refused.
     - in_reply_to: optional Message-ID (<...>) to thread a reply.
+    - reply_to_uid / reply_to_mailbox (default INBOX): answer this message.
+      The server reads it, sets In-Reply-To and References, and puts the
+      quoted original below the new body (Apple Mail style) in the HTML and the
+      plain text. Images that the original shows inline are left out of the
+      quote (quote_note says so). in_reply_to alone still threads without a
+      quote.
+    - draft_uid / draft_mailbox (default: the Drafts mailbox): this message
+      replaces a saved draft. After a successful send the draft is moved to
+      the trash (draft_removed, uid_in_trash); if sending fails it is kept.
+      Needs MODIFY_ENABLED and the mail.modify permission, checked before
+      anything is sent. The message itself is built from the parameters
+      given here, not from the draft.
 
     The From address is fixed and Bcc is not supported. Recipient count,
     recipient addresses or domains, and daily volume are limited by server
     policy. A copy is saved to Sent.
     """
     _require_send_scope()
-    return await _run(_send_email_sync, to, subject, body, cc, in_reply_to,
-                      html_body, css, attachments)
+    if draft_uid is not None:
+        try:
+            _require_modify_scope()
+        except ToolError as exc:
+            raise ToolError(f"{exc} (draft_uid needs it.) Nothing was sent.") from None
+    return await _run(lambda: _send_email_sync(
+        to, subject, body, cc, in_reply_to, html_body, css, attachments,
+        reply_to_uid=reply_to_uid, reply_to_mailbox=reply_to_mailbox,
+        draft_uid=draft_uid, draft_mailbox=draft_mailbox))
 
 
 async def save_draft(
@@ -1475,15 +1672,21 @@ async def save_draft(
     html_body: str | None = None,
     css: str | None = None,
     attachments: list[Attachment] | None = None,
+    reply_to_uid: int | None = None,
+    reply_to_mailbox: str = "INBOX",
 ) -> dict:
     """Build the same message as send_email but save it to Drafts instead of
     sending it, so the user can review and send it from Apple Mail or
     iCloud.com. Takes the same parameters and limits as send_email; nothing
     is sent and the daily send limit is not used.
+
+    reply_to_uid / reply_to_mailbox work as in send_email: the draft becomes a
+    reply with the quoted original.
     """
     _require_send_scope()
-    return await _run(_save_draft_sync, to, subject, body, cc, in_reply_to,
-                      html_body, css, attachments)
+    return await _run(lambda: _save_draft_sync(
+        to, subject, body, cc, in_reply_to, html_body, css, attachments,
+        reply_to_uid=reply_to_uid, reply_to_mailbox=reply_to_mailbox))
 
 
 async def list_outbox_files() -> dict:
@@ -1551,6 +1754,8 @@ async def update_draft(
     attachments: list[Attachment] | None = None,
     keep_attachments: bool = True,
     mailbox: str | None = None,
+    reply_to_uid: int | None = None,
+    reply_to_mailbox: str = "INBOX",
 ) -> dict:
     """Change a draft in Drafts: the new version is saved first, then the
     earlier version is removed. Nothing is sent.
@@ -1566,12 +1771,18 @@ async def update_draft(
     - keep_attachments: keep the earlier version's attachments and the
       inline images its HTML still shows (default true).
 
-    The reply threading (In-Reply-To, References) is kept. The limits of
+    - reply_to_uid / reply_to_mailbox: make the draft a reply to that message
+      (threading headers and the quoted original below the content, as in
+      send_email). If the draft already shows the quote, give the new body
+      too, so that the quote is not added twice.
+
+    Otherwise the reply threading (In-Reply-To, References) is kept. The limits of
     save_draft apply, and each update counts as one draft for the day.
     """
     _require_modify_scope()
-    return await _run(_update_draft_sync, uid, to, subject, body, cc, html_body, css,
-                      attachments, keep_attachments, mailbox)
+    return await _run(lambda: _update_draft_sync(
+        uid, to, subject, body, cc, html_body, css, attachments, keep_attachments, mailbox,
+        reply_to_uid=reply_to_uid, reply_to_mailbox=reply_to_mailbox))
 
 
 async def delete_messages(uids: list[int], mailbox: str = "INBOX", permanent: bool = False) -> dict:
