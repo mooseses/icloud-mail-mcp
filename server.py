@@ -773,9 +773,10 @@ def _append_to_drafts(msg_bytes: bytes) -> str:
 QUOTE_STYLE = "apple"
 
 
-def _fetch_for_quote(mailbox: str, uid: int) -> bytes:
-    """The message replied to, read-only (EXAMINE + BODY.PEEK). Messages above
-    MAX_MESSAGE_BYTES are fetched partially, which is enough for their text."""
+def _fetch_for_quote(mailbox: str, uid: int) -> tuple[bytes, bool]:
+    """The message replied to, read-only (EXAMINE + BODY.PEEK), and whether
+    it was fetched only partially (above MAX_MESSAGE_BYTES: enough for its
+    text, but its inline images are then not taken)."""
     conn = _imap_connect()
     try:
         _examine(conn, mailbox)
@@ -790,7 +791,7 @@ def _fetch_for_quote(mailbox: str, uid: int) -> bytes:
         raw = next((it[1] for it in data or [] if isinstance(it, tuple)), None)
         if typ != "OK" or raw is None:
             raise ToolError(f"Message UID {uid} not found in {mailbox!r}")
-        return raw
+        return raw, partial
     finally:
         _imap_close(conn)
 
@@ -809,9 +810,9 @@ def _load_reply(uid: int | None, mailbox: str | None) -> ReplyQuote | None:
     if uid <= 0:
         raise ToolError("reply_to_uid must be a positive integer")
     mailbox = mailbox or "INBOX"
-    raw = _fetch_for_quote(mailbox, uid)
+    raw, partial = _fetch_for_quote(mailbox, uid)
     try:
-        return quote_original(raw, QUOTE_STYLE, _quote_tz())
+        return quote_original(raw, QUOTE_STYLE, _quote_tz(), partial=partial)
     except ComposeError as exc:
         raise ToolError(str(exc)) from None
 
@@ -891,7 +892,8 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
         # The quote goes below the new content, in the text and in the HTML part.
         body, html = add_quote(body, html, reply)
         quoted = {"style": QUOTE_STYLE, "in_reply_to": reply.message_id,
-                  "inline_images_omitted": reply.inline_images_omitted,
+                  "inline_images": len(reply.inline_images),
+                  "inline_images_missing": reply.inline_images_missing,
                   "truncated": reply.truncated}
 
     try:
@@ -900,6 +902,11 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
             max_total_bytes=MAX_ATTACHMENTS_MB * 1024 * 1024,
             outbox_dir=OUTBOX_DIR, fetch_message=_fetch_full_message)
         _check_attachment_totals(resolved)
+        if reply is not None:
+            # The original's inline images, with their own Content-ID, as
+            # Apple Mail and Outlook send them; one already kept is not repeated.
+            have = {a.cid.lower() for a in resolved if a.cid}
+            resolved += [a for a in reply.inline_images if a.cid.lower() not in have]
         domain = sender.rsplit("@", 1)[-1]
         msg = build_message(
             from_addr=sender, to=to_addrs, cc=cc_addrs, subject=subject,
@@ -924,9 +931,10 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
     if quoted is not None:
         info["quoted_original"] = quoted
         notes = []
-        if reply.inline_images_omitted:
-            notes.append(f"{reply.inline_images_omitted} inline image(s) shown in the original "
-                         "were left out of the quote")
+        if reply.inline_images_missing:
+            notes.append(f"{reply.inline_images_missing} inline image(s) of the original could "
+                         "not be included (the original is larger than MAX_MESSAGE_BYTES, or "
+                         "the image part is missing); their image tags were kept")
         if reply.truncated:
             notes.append("the quoted original was shortened")
         if not reply.message_id:
@@ -937,7 +945,11 @@ def _prepare_message(to: list[str], subject: str, body: str, cc: list[str] | Non
 
 
 def _check_attachment_totals(resolved: list) -> None:
-    """The limits apply to kept and new attachments together."""
+    """The limits apply to kept and new attachments together. Inline images
+    that come from a quoted original (directly, or kept from a draft) are
+    part of the quote, not attachments, and are not counted."""
+    resolved = [a for a in resolved
+                if not (a.cid and a.source in ("quoted_original", "kept_from_draft"))]
     if len(resolved) > MAX_ATTACHMENTS:
         raise ToolError(f"Too many attachments ({len(resolved)} > MAX_ATTACHMENTS={MAX_ATTACHMENTS})")
     if sum(len(a.data) for a in resolved) > MAX_ATTACHMENTS_MB * 1024 * 1024:
@@ -1650,9 +1662,10 @@ async def send_email(
     - reply_to_uid / reply_to_mailbox (default INBOX): answer this message.
       The server reads it, sets In-Reply-To and References, and puts the
       quoted original below the new body (Apple Mail style) in the HTML and the
-      plain text. Images that the original shows inline are left out of the
-      quote (quote_note says so). in_reply_to alone still threads without a
-      quote.
+      plain text. Nothing the original shows is left out: its inline images
+      are sent along with their own Content-ID, and its styles are kept,
+      limited to the quote; its attached files are not carried over.
+      in_reply_to alone still threads without a quote.
     - draft_uid / draft_mailbox (default: the Drafts mailbox): this message
       replaces a saved draft. After a successful send the draft is moved to
       the trash (draft_removed, uid_in_trash); if sending fails it is kept.

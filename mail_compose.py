@@ -11,17 +11,19 @@ import base64
 import binascii
 import email
 import email.policy
+import hashlib
 import html as _html
 import mimetypes
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
 from email.message import EmailMessage
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
 from pydantic import BaseModel, Field
 
@@ -473,76 +475,120 @@ _MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", 
 _DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-class _QuoteText(_HTMLToText):
+class _QuoteText(HTMLParser):
     """HTML to text for a quoted original, as Apple Mail writes it: one line
-    break between blocks (no blank line between every <div>), <br> as a line
-    break, and table cells separated by tabs."""
+    per block (no blank line between every <div>), <br> as a line break,
+    table cells separated by tabs, and "> " for each level of <blockquote>
+    the line is in."""
 
-    _BLOCK = _HTMLToText._BLOCK - {"br", "td", "th"}
+    _BLOCK = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "table",
+              "section", "article", "header", "footer", "ul", "ol", "hr"}
+    _SKIP = {"script", "style", "head", "title", "noscript"}
 
     def __init__(self) -> None:
-        super().__init__()
-        self._cells = 0
+        super().__init__(convert_charrefs=True)
+        self.lines: list[tuple[int, str, bool]] = []
+        self._text: list[str] = []
+        self._depth_at_start: int | None = None
+        self._depth = 0
+        self._skip = 0
         self._pre = 0
+        self._cells = 0
 
-    def _newline(self) -> None:
-        # Whitespace between tags (source formatting) does not count as text.
-        while self.parts and not self.parts[-1].strip(" ") and self.parts[-1] != "\n":
-            self.parts.pop()
-        if self.parts and not self.parts[-1].endswith("\n"):
-            self.parts.append("\n")
+    def _has_text(self) -> bool:
+        return any(t.strip(" ") for t in self._text)
+
+    def _end_line(self, force: bool) -> None:
+        """Finish the current line; an empty one only when ``force`` (<br>)."""
+        if self._has_text() or force:
+            depth = self._depth if self._depth_at_start is None else self._depth_at_start
+            self.lines.append((depth, "".join(self._text), self._pre > 0))
+        self._text = []
+        self._depth_at_start = None
 
     def handle_starttag(self, tag, attrs):
         if tag in self._SKIP:
             self._skip += 1
             return
+        if self._skip:
+            return
         if tag == "br":
-            self.parts.append("\n")
+            self._end_line(True)
+        elif tag == "blockquote":
+            self._end_line(False)
+            self._depth += 1
         elif tag == "tr":
-            self._newline()
+            self._end_line(False)
             self._cells = 0
         elif tag in ("td", "th"):
             if self._cells:
-                self.parts.append("\t")
+                self._text.append("\t")
             self._cells += 1
         elif tag in self._BLOCK:
-            self._newline()
+            self._end_line(False)
         if tag == "pre":
             self._pre += 1
         if tag == "li":
-            self.parts.append("- ")
-        if tag == "a":
-            self._href = dict(attrs).get("href")
+            self._data("- ")
 
     def handle_startendtag(self, tag, attrs):
-        if tag == "br":
-            self.parts.append("\n")
+        self.handle_starttag(tag, attrs)
+        if tag not in ("br", "hr", "img"):
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
         if tag in self._SKIP:
             self._skip = max(0, self._skip - 1)
             return
+        if self._skip:
+            return
+        if tag == "blockquote":
+            self._end_line(False)
+            self._depth = max(0, self._depth - 1)
+        elif tag in self._BLOCK:
+            self._end_line(False)
         if tag == "pre":
             self._pre = max(0, self._pre - 1)
-        if tag in self._BLOCK and tag != "br":
-            self._newline()
-        if tag == "a":
-            self._href = None
+
+    def _data(self, data: str) -> None:
+        if self._depth_at_start is None and data.strip(" "):
+            self._depth_at_start = self._depth
+        self._text.append(data)
 
     def handle_data(self, data):
         if self._skip:
             return
         data = data.replace("\xa0", " ")
-        if not self._pre:
-            data = re.sub(r"\s+", " ", data)
-        self.parts.append(data)
+        if self._pre:
+            parts = data.replace("\r\n", "\n").split("\n")
+            for n, piece in enumerate(parts):
+                if n:
+                    self._end_line(True)
+                if piece:
+                    self._data(piece)
+        else:
+            self._data(re.sub(r"\s+", " ", data))
 
     def text(self) -> str:
-        raw = "".join(self.parts)
-        raw = re.sub(r"[ \r\f\v]+", " ", raw)
-        raw = re.sub(r" *\n *", "\n", raw)
-        raw = re.sub(r" *\t *", "\t", raw)
-        return re.sub(r"\n{3,}", "\n\n", raw).strip("\n ")
+        self._end_line(False)
+        out: list[str] = []
+        for depth, line, pre in self.lines:
+            if pre:  # preformatted: keep the indentation
+                line = line.rstrip()
+            else:
+                line = re.sub(r"[ \r\f\v]+", " ", line)
+                line = re.sub(r" *\t *", "\t", line).strip(" ")
+            prefix = "> " * depth
+            entry = prefix + line
+            # No more than one empty line in a row (at the same depth).
+            if not line and out and out[-1] == prefix:
+                continue
+            out.append(entry)
+        while out and not out[0].replace(">", "").strip():
+            out.pop(0)
+        while out and not out[-1].replace(">", "").strip():
+            out.pop()
+        return "\n".join(out)
 
 
 def quote_text_from_html(html: str) -> str:
@@ -553,6 +599,89 @@ def quote_text_from_html(html: str) -> str:
     except Exception:
         return html_to_text(html)
     return p.text()
+
+
+# CSS from the original, kept inside the quote ---------------------------------
+
+QUOTE_CSS_MAX_CHARS = 100_000
+_CSS_UNSAFE = re.compile(r"expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding"
+                         r"|@import", re.I)
+_CSS_KEEP_AS_IS = ("@font-face", "@keyframes", "@-webkit-keyframes")
+_CSS_RECURSE = ("@media", "@supports")
+
+
+def _css_block_end(css: str, start: int) -> int:
+    """Index just after the "}" that closes the "{" at ``start``."""
+    depth, i, n = 0, start, len(css)
+    quote = None
+    while i < n:
+        c = css[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _scope_selector(sel: str, scope: str) -> str:
+    s = sel.strip()
+    # html, body and :root of the original mean the quote itself.
+    m = re.match(r"^(?:(?:html|body|:root)\b[^\s>+~]*\s*(?:>\s*)?)+", s, re.I)
+    if m:
+        rest = s[m.end():].strip()
+        return f"{scope} {rest}" if rest else scope
+    return f"{scope} {s}"
+
+
+def scope_css(css: str, scope: str) -> str:
+    """The rules of ``css`` limited to elements inside ``scope`` (a selector
+    such as ".quoted-1a2b3c4d"). @import, @charset, @namespace and @page are
+    dropped, as are rules that could run code; @media and @supports keep
+    their condition with the rules inside scoped."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    css = css.replace("<!--", " ").replace("-->", " ")
+    out: list[str] = []
+    i, n = 0, len(css)
+    while i < n:
+        brace = css.find("{", i)
+        semi = css.find(";", i)
+        if brace < 0:
+            break
+        prelude = css[i:brace].strip()
+        if prelude.startswith("@") and 0 <= semi < brace:
+            i = semi + 1            # a statement at-rule such as @import or @charset
+            continue
+        end = _css_block_end(css, brace)
+        body = css[brace + 1:end - 1]
+        low = prelude.lower()
+        if low.startswith(_CSS_RECURSE):
+            inner = scope_css(body, scope)
+            if inner:
+                out.append(f"{prelude}{{{inner}}}")
+        elif low.startswith(_CSS_KEEP_AS_IS):
+            if not _CSS_UNSAFE.search(body):
+                out.append(f"{prelude}{{{body}}}")
+        elif prelude and not prelude.startswith("@") and not _CSS_UNSAFE.search(body):
+            sels = [_scope_selector(s, scope) for s in prelude.split(",") if s.strip()]
+            if sels:
+                out.append(f"{', '.join(sels)} {{{body.strip()}}}")
+        i = end
+    text = "\n".join(out)
+    # Nothing in the style element may close it or open markup.
+    return text.replace("<", "\\3c ")
+
+
+_STYLE_BLOCK = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
 
 
 APPLE_HTML_OPEN = ('<html class="apple-mail-supports-explicit-dark-mode"><head>'
@@ -573,9 +702,14 @@ class ReplyQuote:
     subject: str
     text: str                       # quote block for the plain-text part
     html: str                       # quote block for the HTML part
-    inline_images_omitted: int
     truncated: bool
     style: str = ""
+    # The original's inline parts that the quote shows by cid:, to be sent
+    # along as related parts with the same Content-ID.
+    inline_images: list = field(default_factory=list)
+    # cid: references that could not be resolved (part missing, or the
+    # original was fetched only partially); their tags are kept.
+    inline_images_missing: int = 0
 
 
 def _part_text(part: email.message.Message) -> str:
@@ -628,7 +762,8 @@ def _body_inner(html: str) -> str:
     return re.sub(r"</?(?:html|body)[^>]*>|<!doctype[^>]*>", "", html, flags=re.I)
 
 
-_CID_IMG = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"']?)\s*cid:[^\"'>\s]*\1[^>]*>", re.I)
+_CID_REF = re.compile(r"""\bcid:([^"'\s<>()]+)""", re.I)
+_CID_OK = re.compile(r"^[^\s<>\x00-\x1f\"]{1,250}$")
 
 
 def text_to_html(text: str) -> str:
@@ -637,8 +772,59 @@ def text_to_html(text: str) -> str:
     return "\n".join(f"<div>{_html.escape(line) or '<br>'}</div>" for line in lines)
 
 
+def _content_id(part: email.message.Message) -> str:
+    return str(part.get("Content-ID", "")).strip().strip("<>").strip()
+
+
+def _has_html(part: email.message.Message) -> bool:
+    return any(p.get_content_type() == "text/html" for p in part.walk())
+
+
+def _body_pieces(msg: email.message.Message) -> list[tuple[str, Any]]:
+    """What a mail app shows as the message, in order: ("html", str),
+    ("text", str) and ("image", part) for images shown inline without a
+    cid: reference. multipart/alternative shows its richest version and
+    multipart/related its root; its other parts are found by cid. Attached
+    files and attached messages are not part of the content."""
+    pieces: list[tuple[str, Any]] = []
+
+    def walk(part: email.message.Message) -> None:
+        ctype = part.get_content_type()
+        if ctype == "message/rfc822":
+            return
+        if part.is_multipart():
+            subs = [p for p in part.get_payload() if isinstance(p, email.message.Message)]
+            if not subs:
+                return
+            if ctype == "multipart/alternative":
+                html = [p for p in subs if _has_html(p)]
+                plain = [p for p in subs if p.get_content_type() == "text/plain"]
+                walk(html[-1] if html else plain[-1] if plain else subs[-1])
+            elif ctype == "multipart/related":
+                start = str(part.get_param("start") or "").strip().strip("<>")
+                root = next((p for p in subs if start and _content_id(p) == start), subs[0])
+                walk(root)
+            else:
+                for p in subs:
+                    walk(p)
+            return
+        disp = part.get_content_disposition()
+        if disp == "attachment":
+            return
+        if ctype == "text/html":
+            pieces.append(("html", _part_text(part)))
+        elif ctype == "text/plain":
+            if not (part.get_filename() and disp != "inline"):
+                pieces.append(("text", _part_text(part)))
+        elif part.get_content_maintype() == "image":
+            pieces.append(("image", part))
+
+    walk(msg)
+    return pieces
+
+
 def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
-                   max_chars: int = QUOTE_MAX_CHARS) -> ReplyQuote:
+                   max_chars: int = QUOTE_MAX_CHARS, partial: bool = False) -> ReplyQuote:
     """Threading headers and a quote block for a reply to the message ``raw``.
 
     style "outlook": a rule, then From/Sent/To/Cc/Subject lines, then the
@@ -646,8 +832,14 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
     "On <date>, <name> <<address>> wrote:" and the original in
     <blockquote type="cite">, with "> " before each line in plain text (as
     Apple Mail writes it). Dates are shown in ``tz``, or in the original's
-    own offset when tz is None. Images that the original shows from its own
-    parts (cid:) are left out, because the reply does not carry them."""
+    own offset when tz is None.
+
+    Nothing the original shows is left out: images it shows from its own
+    parts keep their <img src="cid:..."> and are returned in
+    ``inline_images`` to be sent along with the same Content-ID; its style
+    rules are kept, limited to the quote. Attached files are not carried
+    over. ``partial``: ``raw`` is only the start of a larger message, so its
+    images are not taken (their tags stay; inline_images_missing counts them)."""
     if style not in ("outlook", "apple"):
         raise ComposeError(f"Unknown quote style {style!r}")
     msg = email.message_from_bytes(raw, policy=email.policy.default)
@@ -657,43 +849,79 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
     refs = _thread_ids(str(msg.get("References", "")) or str(msg.get("In-Reply-To", "")),
                        mid if mid_ok else None)
 
-    skip = {id(p) for p in attachment_parts(msg)}
-    plain_part = html_part = None
+    by_cid: dict[str, email.message.Message] = {}
     for part in msg.walk():
-        if part.is_multipart() or id(part) in skip:
-            continue
-        ctype = part.get_content_type()
-        if ctype == "text/plain" and plain_part is None:
-            plain_part = part
-        elif ctype == "text/html" and html_part is None:
-            html_part = part
-    orig_html = _part_text(html_part) if html_part is not None else None
-    if style == "apple" and orig_html is not None:
-        # Apple Mail quotes the HTML version, cells tab-separated.
-        orig_text = quote_text_from_html(_body_inner(orig_html))
-    elif plain_part is not None:
-        orig_text = _part_text(plain_part)
-    elif orig_html is not None:
-        orig_text = html_to_text(orig_html)
+        if not part.is_multipart():
+            cid = _content_id(part)
+            if cid:
+                by_cid.setdefault(cid, part)
+
+    pieces = _body_pieces(msg)
+    css_parts: list[str] = []
+    chunks: list[str] = []
+    n_html = 0
+    for kind, value in pieces:
+        if kind == "html":
+            n_html += 1
+            css_parts += _STYLE_BLOCK.findall(value)
+            inner = _STYLE_BLOCK.sub("", sanitize_html(_body_inner(value))[0])
+            chunks.append(inner)
+        elif kind == "text":
+            chunks.append(text_to_html(value.replace("\r\n", "\n").strip("\n")))
+        else:  # an image shown inline without a cid: reference
+            cid = _content_id(value)
+            if not cid or by_cid.get(cid) is not value:
+                digest = hashlib.sha256(value.get_payload(decode=True) or b"").hexdigest()[:12]
+                cid = f"quoted-image-{len(chunks) + 1}.{digest}@local"
+                by_cid[cid] = value
+            chunks.append(f'<div><img src="cid:{_html.escape(cid)}"></div>')
+    inner = "\n".join(chunks)
+
+    plain_parts = [v for k, v in pieces if k == "text"]
+    if style == "outlook" and len(pieces) == 1 and pieces[0][0] == "text":
+        orig_text = plain_parts[0]
+    elif style == "outlook" and len(pieces) == 1 and n_html == 1:
+        # Outlook writes the original's own plain-text version when there is one.
+        alt = next((p for p in msg.walk() if p.get_content_type() == "text/plain"
+                    and p.get_content_disposition() != "attachment"), None)
+        orig_text = _part_text(alt) if alt is not None else html_to_text(inner)
+    elif style == "outlook":
+        orig_text = html_to_text(inner)
     else:
-        orig_text = ""
+        orig_text = quote_text_from_html(inner)
     orig_text = orig_text.replace("\r\n", "\n").strip("\n")
 
     truncated = False
     if len(orig_text) > max_chars:
         orig_text = orig_text[:max_chars].rstrip() + "\n[...]"
         truncated = True
-    omitted = 0
-    if orig_html is not None:
-        inner = sanitize_html(_body_inner(orig_html))[0]
-        cids = {m.group(0) for m in _CID_IMG.finditer(inner)}
-        omitted = len(cids)
-        inner = _CID_IMG.sub("", inner)
-        if len(inner) > max_chars:
-            inner = text_to_html(orig_text)
-            truncated = True
-    else:
+    if len(inner) > max_chars:
         inner = text_to_html(orig_text)
+        css_parts = []
+        truncated = True
+
+    scope = "quoted-" + hashlib.sha256((mid if mid_ok else "").encode() + raw[:4096]).hexdigest()[:10]
+    css = scope_css("\n".join(css_parts)[:QUOTE_CSS_MAX_CHARS], "." + scope) if css_parts else ""
+    style_el = f"<style>{css}</style>" if css else ""
+    cls = f' class="{scope}"' if css else ""
+
+    images: list[ResolvedAttachment] = []
+    missing = 0
+    seen: set[str] = set()
+    for m in _CID_REF.finditer(inner + css):
+        cid = unquote(_html.unescape(m.group(1)))
+        if cid in seen:
+            continue
+        seen.add(cid)
+        part = by_cid.get(cid) or next((p for c, p in by_cid.items() if c.lower() == cid.lower()),
+                                       None)
+        data = part.get_payload(decode=True) if part is not None and not partial else None
+        if part is None or not data or not _CID_OK.match(cid):
+            missing += 1
+            continue
+        maintype, subtype = part.get_content_maintype(), part.get_content_subtype()
+        name = _clean_filename(part.get_filename() or f"image{len(images) + 1}.{subtype}")
+        images.append(ResolvedAttachment(name, maintype, subtype, data, "quoted_original", cid))
 
     sender = _people([str(v) for v in msg.get_all("From", [])])
     to = _people([str(v) for v in msg.get_all("To", [])])
@@ -724,23 +952,23 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
         html = ('<hr style="display:inline-block;width:98%" tabindex="-1">\n'
                 '<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" '
                 f'style="font-size:11pt" color="#000000">{head}</font>\n<div>&nbsp;</div></div>\n'
-                f"<div>{inner}</div>")
+                f"<div{cls}>{style_el}{inner}</div>")
     else:
         when = _date_apple(dt) if dt else raw_date
         who = _person(*sender[0]) if sender else "(unknown sender)"
         line = f"On {when}, {who} wrote:" if when else f"{who} wrote:"
         # As Apple Mail: "> " before every line, the attribution included and
-        # followed by one "> " line.
+        # followed by one "> " line; nested quotes get one "> " per level.
         lines = [line, ""] + (orig_text.split("\n") if orig_text else [])
         text = "\n".join(f"> {l}" for l in lines)
         html = (f'<div><div dir="ltr"><br><blockquote type="cite">{esc(line)}<br><br>'
-                f'</blockquote></div><blockquote type="cite"><div dir="ltr">{inner}</div>'
-                "</blockquote></div>")
+                f'</blockquote></div><blockquote type="cite"><div dir="ltr"{cls}>{style_el}'
+                f"{inner}</div></blockquote></div>")
 
     return ReplyQuote(message_id=mid if mid_ok else None,
                       references=" ".join(refs) if refs else None, subject=subject,
-                      text=text, html=html, inline_images_omitted=omitted, truncated=truncated,
-                      style=style)
+                      text=text, html=html, truncated=truncated, style=style,
+                      inline_images=images, inline_images_missing=missing)
 
 
 def add_quote(text: str, html: str | None, quote: ReplyQuote) -> tuple[str, str]:

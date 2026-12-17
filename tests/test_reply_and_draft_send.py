@@ -61,6 +61,31 @@ ORIGINAL_HTML_WITH_IMAGE = (
 ).encode()
 
 
+LOGO_CID = "4f95416c-0b1d-4c55-9e7a-1f2e3d4c5b6a"
+LOGO_PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+SIGNED_ORIGINAL = (
+    'From: Kim Park <kim@example.org>\r\nTo: owner@example.com\r\nSubject: Booking\r\n'
+    "Date: Wed, 16 Dec 2026 15:00:00 +0000\r\nMessage-ID: <signed@example.org>\r\n"
+    'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="M"\r\n\r\n'
+    '--M\r\nContent-Type: multipart/alternative; boundary="A"\r\n\r\n'
+    "--A\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour booking is confirmed.\r\n"
+    '--A\r\nContent-Type: multipart/related; boundary="R"\r\n\r\n'
+    "--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+    '<html><head><style type="text/css" style="display:none;"> P {margin-top:0;margin-bottom:0;} '
+    "</style></head><body><div><p>Your booking is confirmed.</p>"
+    "<blockquote><div>Earlier question</div><blockquote><div>First note</div></blockquote>"
+    "</blockquote>"
+    f'<span><img src="cid:{LOGO_CID}" width="120" alt="Company logo"></span></div></body></html>\r\n'
+    f"--R\r\nContent-Type: image/png; name=logo.png\r\nContent-ID: <{LOGO_CID}>\r\n"
+    "Content-Disposition: inline; filename=logo.png\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    + __import__("base64").b64encode(LOGO_PNG).decode() + "\r\n--R--\r\n--A--\r\n"
+    "--M\r\nContent-Type: application/pdf; name=invoice.pdf\r\n"
+    "Content-Disposition: attachment; filename=invoice.pdf\r\nContent-Transfer-Encoding: base64"
+    "\r\n\r\nJVBERi0xLjQK\r\n--M--\r\n"
+).encode()
+LOGO_TAG = f'<img src="cid:{LOGO_CID}" width="120" alt="Company logo">'
+
+
 def draft_bytes(mid: str = "<draft-9@example.com>") -> bytes:
     return (f"From: owner@example.com\r\nTo: friend@example.org\r\nSubject: Draft\r\n"
             f"Message-ID: {mid}\r\nDate: Wed, 16 Dec 2026 10:00:00 +0000\r\n"
@@ -222,13 +247,96 @@ class QuoteFormatTests(unittest.TestCase):
         self.assertEqual(q.message_id, "<orig@example.org>")
         self.assertEqual(q.references, "<first@example.org> <orig@example.org>")
 
-    def test_html_original_is_cleaned_and_inline_images_counted(self):
+    def test_html_original_is_cleaned_and_inline_images_kept(self):
         q = quote_original(ORIGINAL_HTML_WITH_IMAGE, "apple")
-        self.assertEqual(q.inline_images_omitted, 1)
-        self.assertNotIn("cid:", q.html)
+        self.assertEqual([a.cid for a in q.inline_images], ["logo1"])
+        self.assertEqual(q.inline_images_missing, 0)
+        self.assertIn('<img src="cid:logo1" alt="logo">', q.html)
         self.assertNotIn("<script", q.html)
-        self.assertNotIn("<style", q.html)   # the original's head is not carried over
         self.assertIn("<p>See the logo</p>", q.html)
+
+    def test_inline_signature_image_kept_unchanged_both_styles(self):
+        for style in ("apple", "outlook"):
+            q = quote_original(SIGNED_ORIGINAL, style)
+            self.assertIn(LOGO_TAG, q.html, style)          # the tag is not touched
+            self.assertEqual(len(q.inline_images), 1, style)
+            img = q.inline_images[0]
+            self.assertEqual((img.cid, img.maintype, img.subtype, img.data),
+                             (LOGO_CID, "image", "png", LOGO_PNG))
+            self.assertEqual(img.source, "quoted_original")
+            self.assertEqual(q.inline_images_missing, 0)
+
+    def test_attached_files_are_not_carried_over(self):
+        for style in ("apple", "outlook"):
+            q = quote_original(SIGNED_ORIGINAL, style)
+            self.assertNotIn("invoice", " ".join(a.filename for a in q.inline_images))
+            self.assertNotIn("JVBERi0", q.html)
+
+    def test_original_styles_kept_and_scoped_inside_the_quote(self):
+        for style in ("apple", "outlook"):
+            q = quote_original(SIGNED_ORIGINAL, style)
+            m = __import__("re").search(r'class="(quoted-[0-9a-f]+)"><style>(.*?)</style>', q.html,
+                                        __import__("re").S)
+            self.assertIsNotNone(m, style)
+            scope, css = m.groups()
+            self.assertEqual(css, f".{scope} P {{margin-top:0;margin-bottom:0;}}")
+            # The style element sits inside the quote, after the attribution.
+            if style == "apple":
+                self.assertLess(q.html.index("wrote:"), q.html.index("<style>"))
+                self.assertLess(q.html.rindex('<blockquote type="cite">'), q.html.index("<style>"))
+            else:
+                self.assertLess(q.html.index("<b>Subject:</b>"), q.html.index("<style>"))
+
+    def test_unsafe_or_global_css_is_dropped(self):
+        raw = ORIGINAL_HTML_WITH_IMAGE.replace(
+            b"<style>p{color:red}</style>",
+            b'<style><!-- @import url(https://x.example/a.css); @page s {size:a4} '
+            b"body {background:#eee} a {background:url(javascript:alert(1))} "
+            b'@media screen {td {padding:2px}} div:after {content:"</style><b>"} --></style>')
+        q = quote_original(raw, "apple")
+        css = __import__("re").search(r"<style>(.*?)</style>", q.html, __import__("re").S).group(1)
+        scope = __import__("re").search(r'class="(quoted-[0-9a-f]+)"', q.html).group(1)
+        self.assertNotIn("@import", css)
+        self.assertNotIn("@page", css)
+        self.assertNotIn("javascript", css)
+        self.assertNotIn("<", css)
+        self.assertIn(f".{scope} {{background:#eee}}", css)
+        self.assertIn(f"@media screen{{.{scope} td {{padding:2px}}}}", css)
+
+    def test_nested_blockquotes_set_the_plain_text_depth(self):
+        q = quote_original(SIGNED_ORIGINAL, "apple")
+        self.assertIn("> Your booking is confirmed.\n> > Earlier question\n> > > First note", q.text)
+
+    def test_partial_original_keeps_tags_and_reports_missing_images(self):
+        q = quote_original(SIGNED_ORIGINAL, "apple", partial=True)
+        self.assertIn(LOGO_TAG, q.html)
+        self.assertEqual(q.inline_images, [])
+        self.assertEqual(q.inline_images_missing, 1)
+
+    def test_reference_without_a_part_is_counted_missing(self):
+        raw = SIGNED_ORIGINAL.replace(f"Content-ID: <{LOGO_CID}>".encode(), b"Content-ID: <other>")
+        q = quote_original(raw, "apple")
+        self.assertIn(LOGO_TAG, q.html)
+        self.assertEqual(q.inline_images_missing, 1)
+
+    def test_image_between_html_parts_is_kept(self):
+        # Apple Mail sends a photo pasted between paragraphs as
+        # multipart/mixed: html, image (inline), html.
+        raw = (
+            'From: Ann Lee <ann@example.org>\r\nSubject: Photo\r\nMessage-ID: <mix@example.org>\r\n'
+            "Date: Wed, 16 Dec 2026 15:00:00 +0000\r\n"
+            'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="X"\r\n\r\n'
+            "--X\r\nContent-Type: text/html\r\n\r\n<html><body><div>Before</div></body></html>\r\n"
+            "--X\r\nContent-Type: image/jpeg; name=p.jpg\r\nContent-Disposition: inline; "
+            "filename=p.jpg\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/4AAQ\r\n"
+            "--X\r\nContent-Type: text/html\r\n\r\n<html><body><div>After</div></body></html>\r\n"
+            "--X--\r\n").encode()
+        q = quote_original(raw, "apple")
+        self.assertEqual(len(q.inline_images), 1)
+        cid = q.inline_images[0].cid
+        self.assertLess(q.html.index("Before"), q.html.index(f'src="cid:{cid}"'))
+        self.assertLess(q.html.index(f'src="cid:{cid}"'), q.html.index("After"))
+        self.assertIn("> Before\n> After", q.text)
 
     def test_long_original_is_shortened(self):
         raw = ORIGINAL.replace(b"Shall we meet at noon?", b"x" * 5000)
@@ -263,7 +371,8 @@ class ReplyTests(Base):
                                       None, None, None, None, None, reply_to_uid=self.orig)
         self.assertEqual(out["quoted_original"]["uid"], self.orig)
         self.assertEqual(out["quoted_original"]["mailbox"], "INBOX")
-        self.assertEqual(out["quoted_original"]["inline_images_omitted"], 0)
+        self.assertEqual(out["quoted_original"]["inline_images"], 0)
+        self.assertEqual(out["quoted_original"]["inline_images_missing"], 0)
         self.assertNotIn("quote_note", out)
         raw = self.store.raw(DRAFTS, self.store.uids(DRAFTS)[0])
         msg = self.parsed(raw)
@@ -314,15 +423,68 @@ class ReplyTests(Base):
             server._save_draft_sync(["ann@example.org"], "Re", "ok", None, "<other@example.org>",
                                     None, None, None, reply_to_uid=self.orig)
 
-    def test_inline_images_left_out_are_reported(self):
-        uid = self.store.add("INBOX", ORIGINAL_HTML_WITH_IMAGE)
-        out = server._save_draft_sync(["ann@example.org"], "Re: Logo", "Nice.", None, None,
+    def related_images(self, raw: bytes) -> list:
+        return [p for p in self.parsed(raw).walk() if p.get_content_maintype() == "image"]
+
+    def test_reply_carries_the_inline_signature_image(self):
+        uid = self.store.add("INBOX", SIGNED_ORIGINAL)
+        out = server._save_draft_sync(["kim@example.org"], "Re: Booking", "Thanks.", None, None,
                                       None, None, None, reply_to_uid=uid)
-        self.assertEqual(out["quoted_original"]["inline_images_omitted"], 1)
-        self.assertIn("1 inline image", out["quote_note"])
+        self.assertEqual(out["quoted_original"]["inline_images"], 1)
+        self.assertEqual(out["quoted_original"]["inline_images_missing"], 0)
+        self.assertNotIn("quote_note", out)
+        raw = self.store.raw(DRAFTS, self.store.uids(DRAFTS)[0])
+        _text, html = self.parts(raw)
+        self.assertIn(LOGO_TAG, html)
+        imgs = self.related_images(raw)
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0]["Content-ID"], f"<{LOGO_CID}>")
+        self.assertEqual(imgs[0].get_content_disposition(), "inline")
+        self.assertEqual(imgs[0].get_payload(decode=True), LOGO_PNG)
+        # It sits in multipart/related with the HTML, as Apple Mail sends it.
+        related = next(p for p in self.parsed(raw).walk()
+                       if p.get_content_type() == "multipart/related")
+        self.assertEqual([p.get_content_type() for p in related.iter_parts()],
+                         ["text/html", "image/png"])
+        # The original's PDF attachment is not added.
+        self.assertFalse(any(p.get_filename() == "invoice.pdf" for p in self.parsed(raw).walk()))
+
+    def test_sent_reply_carries_the_image(self):
+        uid = self.store.add("INBOX", SIGNED_ORIGINAL)
+        out = server._send_email_sync(["kim@example.org"], "Re: Booking", "Thanks.", None, None,
+                                      reply_to_uid=uid)
+        self.assertEqual(out["status"], "sent")
+        sent = FakeSMTP.sent[-1]
+        sent = sent if isinstance(sent, bytes) else sent.encode()
+        self.assertEqual([p["Content-ID"] for p in self.related_images(sent)], [f"<{LOGO_CID}>"])
+
+    def test_quoted_images_do_not_count_as_attachments(self):
+        uid = self.store.add("INBOX", SIGNED_ORIGINAL)
+        with mock.patch.object(server, "MAX_ATTACHMENTS", 0):
+            out = server._save_draft_sync(["kim@example.org"], "Re", "Thanks.", None, None,
+                                          None, None, None, reply_to_uid=uid)
+        self.assertEqual(out["quoted_original"]["inline_images"], 1)
+
+    def test_updated_reply_draft_keeps_the_image_once(self):
+        uid = self.store.add("INBOX", SIGNED_ORIGINAL)
+        server._save_draft_sync(["kim@example.org"], "Re: Booking", "Thanks.", None, None,
+                                None, None, None, reply_to_uid=uid)
+        d = self.store.uids(DRAFTS)[0]
+        server._update_draft_sync(d, None, "Re: Booking (dates)", None, None, None, None, None,
+                                  True, None)
+        raw = self.store.raw(DRAFTS, self.store.uids(DRAFTS)[-1])
+        self.assertIn(LOGO_TAG, self.parts(raw)[1])
+        self.assertEqual([p["Content-ID"] for p in self.related_images(raw)], [f"<{LOGO_CID}>"])
+
+    def test_large_original_reports_missing_images(self):
+        uid = self.store.add("INBOX", SIGNED_ORIGINAL)
+        with mock.patch.object(server, "MAX_MESSAGE_BYTES", len(SIGNED_ORIGINAL) - 10):
+            out = server._save_draft_sync(["kim@example.org"], "Re", "Thanks.", None, None,
+                                          None, None, None, reply_to_uid=uid)
+        self.assertEqual(out["quoted_original"]["inline_images_missing"], 1)
+        self.assertIn("could not be included", out["quote_note"])
         _text, html = self.parts(self.store.raw(DRAFTS, self.store.uids(DRAFTS)[0]))
-        self.assertNotIn("cid:", html)
-        self.assertIn("See the logo", html)
+        self.assertIn(LOGO_TAG, html)
 
     def test_send_email_reply(self):
         out = server._send_email_sync(["ann@example.org"], "Re", "Noon works.", None, None,
