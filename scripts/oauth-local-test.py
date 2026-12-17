@@ -21,6 +21,7 @@ Options:
   --check-wrong-passphrase  also check that a wrong passphrase is refused; this counts
                             towards the sign-in lockout (5 failures in 15 minutes)
   --print-token             print a fresh access token at the end and do not revoke it
+                            (masked on stdout; the full token goes to stderr)
 
 Without --allow-send, and when the server offers send_email, the script checks
 that a read-only token is refused by send_email before anything is sent.
@@ -302,7 +303,11 @@ def main():
                                                 "client_id": client_id, "code_verifier": verifier}, form=True)
         t3 = json.loads(raw) if st == 200 else {}
         if check(t3.get("access_token"), "fresh token issued"):
-            print("ACCESS_TOKEN=" + t3["access_token"])
+            at3 = t3["access_token"]
+            # Mask the token on stdout (logs, CI output); the real value goes to
+            # stderr only, e.g. 2>token.txt to capture it.
+            print("ACCESS_TOKEN=%s...%s (full token written to stderr)" % (at3[:8], at3[-4:]))
+            print("ACCESS_TOKEN=" + at3, file=sys.stderr)
     return finish()
 
 

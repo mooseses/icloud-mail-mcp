@@ -140,12 +140,25 @@ _URL_ATTRS = {"href", "src", "action", "formaction", "background", "poster", "xl
               "srcset", "lowsrc", "dynsrc"}
 
 
-def _bad_url(value: str, attr: str) -> bool:
+def _bad_scheme(value: str, attr: str) -> bool:
     v = re.sub(r"[\x00-\x20]+", "", value).lower()
     if v.startswith(("javascript:", "vbscript:", "livescript:")):
         return True
     if v.startswith("data:"):
         return not (attr in ("src", "srcset") and v.startswith("data:image/") and "svg" not in v[:20])
+    return False
+
+
+def _bad_url(value: str, attr: str) -> bool:
+    if _bad_scheme(value, attr):
+        return True
+    if attr == "srcset":
+        # Every candidate of a srcset list is a URL, not only the first one:
+        # check the URL (first whitespace-delimited token) of each candidate.
+        for candidate in value.split(","):
+            parts = candidate.split()
+            if parts and _bad_scheme(parts[0], attr):
+                return True
     return False
 
 

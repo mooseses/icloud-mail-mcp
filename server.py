@@ -1000,9 +1000,10 @@ def _today_send_count() -> int:
 
 
 def _log_send(record: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = {"ts": datetime.now(timezone.utc).isoformat(), **record}
-    with SEND_LOG.open("a", encoding="utf-8") as fh:
+    fd = os.open(SEND_LOG, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
