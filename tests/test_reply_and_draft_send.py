@@ -1,7 +1,8 @@
 """Replies with the quoted original (reply_to_uid) and sending from a draft
 (draft_uid), against an in-memory IMAP server and a fake SMTP server.
 
-Both quote styles of mail_compose are checked; the server uses "apple".
+Both quote styles of mail_compose are checked; the server uses "apple"
+(Apple Mail's own layout and page wrapper, time in QUOTE_TIMEZONE).
 
 Run from the repository root:  python -m unittest discover -s tests
 """
@@ -140,16 +141,63 @@ class Base(unittest.TestCase):
 class QuoteFormatTests(unittest.TestCase):
     def test_apple_style(self):
         q = quote_original(ORIGINAL, "apple")
-        self.assertTrue(q.text.startswith(
-            "On Dec 16, 2026, at 3:00 PM, Ann Lee <ann@example.org> wrote:\n\n"))
-        self.assertIn("> Shall we meet at noon?\n>\n> Ann", q.text)
-        self.assertIn("<div>On Dec 16, 2026, at 3:00 PM, Ann Lee &lt;ann@example.org&gt; "
-                      "wrote:</div>", q.html)
-        self.assertIn('<blockquote type="cite">', q.html)
-        self.assertLess(q.html.index("wrote:"), q.html.index("<blockquote"))
+        # As Apple Mail: "> " before every line, the attribution included.
+        self.assertEqual(q.text, "> On Dec 16, 2026, at 3:00 PM, Ann Lee <ann@example.org> wrote:\n"
+                                 "> \n> Shall we meet at noon?\n> \n> Ann")
+        # The attribution sits in its own cite blockquote, the original in a second one.
+        self.assertTrue(q.html.startswith(
+            '<div><div dir="ltr"><br><blockquote type="cite">On Dec 16, 2026, at 3:00 PM, '
+            "Ann Lee &lt;ann@example.org&gt; wrote:<br><br></blockquote></div>"
+            '<blockquote type="cite"><div dir="ltr">'))
+        self.assertTrue(q.html.endswith("</div></blockquote></div>"))
+
+    def test_apple_time_is_local_and_rounded_to_the_minute(self):
+        raw = ORIGINAL.replace(b"15:00:00 +0000", b"20:50:54 +0000")
+        q = quote_original(raw, "apple", ZoneInfo("America/New_York"))
+        self.assertTrue(q.text.startswith("> On Dec 16, 2026, at 3:51 PM,"))
+        q = quote_original(raw, "apple", ZoneInfo("UTC"))
+        self.assertTrue(q.text.startswith("> On Dec 16, 2026, at 8:51 PM,"))
+
+    def test_apple_text_from_html_original(self):
+        raw = ORIGINAL_HTML_WITH_IMAGE.replace(
+            b"<p>See the logo</p>",
+            b"<div>Line one</div>\n<div>Line two</div>\n<div><br></div>\n<div>After a gap</div>"
+            b"<table>\n<tr><td>Date</td>\n<td>Time</td></tr><tr><td>Fri</td><td>Noon</td></tr>"
+            b"</table><p>End&nbsp;here<br>next</p>")
+        q = quote_original(raw, "apple")
+        self.assertIn("> Line one\n> Line two\n> \n> After a gap\n> Date\tTime\n"
+                      "> Fri\tNoon\n> End here\n> next", q.text)
+        self.assertNotIn("\n>\n", q.text)
+
+    def test_apple_wrapper_without_font_or_doctype(self):
+        q = quote_original(ORIGINAL, "apple")
+        _, html = add_quote("Noon works.\n\nSam", None, q)
+        self.assertTrue(html.startswith(
+            '<html class="apple-mail-supports-explicit-dark-mode"><head><meta '
+            'http-equiv="content-type" content="text/html; charset=utf-8"></head>'
+            '<body dir="auto">'))
+        self.assertTrue(html.endswith("</body></html>"))
+        for absent in ("DOCTYPE", "viewport", "font-family", "font-size", "<style"):
+            self.assertNotIn(absent, html)
+
+    def test_apple_wrapper_keeps_given_html_and_styles(self):
+        q = quote_original(ORIGINAL, "apple")
+        given = ('<!DOCTYPE html>\n<html><head><meta name="viewport" content="x">'
+                 "<style>p{margin:0}</style></head><body><p>Noon <b>works</b>.</p></body></html>")
+        _, html = add_quote("Noon works.", given, q)
+        self.assertNotIn("DOCTYPE", html)
+        self.assertNotIn("viewport", html)
+        self.assertIn("<style>p{margin:0}</style></head>", html)
+        self.assertLess(html.index("<b>works</b>"), html.index("wrote:"))
+
+    def test_outlook_style_is_unchanged_by_the_apple_wrapper(self):
+        q = quote_original(ORIGINAL, "outlook")
+        _, html = add_quote("Noon works.", None, q)
+        self.assertNotIn("apple-mail", html)
+        self.assertTrue(q.text.startswith("________________________________"))
 
     def test_outlook_style(self):
-        q = quote_original(ORIGINAL, "outlook", ZoneInfo("America/Toronto"))
+        q = quote_original(ORIGINAL, "outlook", ZoneInfo("America/New_York"))
         self.assertEqual(q.text.split("\n")[:6], [
             "________________________________",
             "From: Ann Lee <ann@example.org>",
@@ -191,7 +239,7 @@ class QuoteFormatTests(unittest.TestCase):
     def test_add_quote_puts_quote_below_body(self):
         q = quote_original(ORIGINAL, "apple")
         text, html = add_quote("Noon works.", None, q)
-        self.assertTrue(text.startswith("Noon works.\n\nOn Dec 16"))
+        self.assertTrue(text.startswith("Noon works.\n\n> On Dec 16"))
         self.assertLess(html.index("Noon works."), html.index("wrote:"))
         self.assertLess(html.index("</blockquote>"), html.index("</body>"))
 
@@ -226,9 +274,20 @@ class ReplyTests(Base):
         self.assertIn("Shall we meet at noon?", text)
         self.assertLess(html.index("Noon works."), html.index("Shall we meet at noon?"))
         self.assertEqual(server.QUOTE_STYLE, "apple")
-        self.assertIn("On Dec 16, 2026, at 3:00 PM, Ann Lee <ann@example.org> wrote:", text)
+        self.assertIn("> On Dec 16, 2026, at 3:00 PM, Ann Lee <ann@example.org> wrote:", text)
         self.assertIn("> Shall we meet at noon?", text)
         self.assertIn('<blockquote type="cite">', html)
+
+    def test_quote_timezone_setting(self):
+        self.assertEqual(server.QUOTE_TIMEZONE, "UTC")   # the default
+        with mock.patch.object(server, "QUOTE_TIMEZONE", "America/New_York"):
+            server._save_draft_sync(["ann@example.org"], "Re", "Noon works.", None, None,
+                                          None, None, None, reply_to_uid=self.orig)
+            text, _ = self.parts(self.store.raw(DRAFTS, self.store.uids(DRAFTS)[-1]))
+            self.assertIn("> On Dec 16, 2026, at 10:00 AM, Ann Lee", text)
+            self.assertEqual(server._config_errors(), [])
+        with mock.patch.object(server, "QUOTE_TIMEZONE", "Mars/Olympus"):
+            self.assertTrue(any("QUOTE_TIMEZONE" in e for e in server._config_errors()))
 
     def test_reply_with_html_body(self):
         server._save_draft_sync(["ann@example.org"], "Re", "", None, None,

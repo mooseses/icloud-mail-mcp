@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 from urllib.parse import urlparse
 
@@ -167,6 +168,8 @@ MAX_DRAFTS_PER_DAY = _env_int("MAX_DRAFTS_PER_DAY", 50)
 # Editing drafts and deleting mail (update_draft, delete_messages). Off by default.
 MODIFY_ENABLED = _env_bool("MODIFY_ENABLED", False)
 TRASH_MAILBOX = os.environ.get("TRASH_MAILBOX", "").strip()  # auto-detect if empty
+# Time zone of the "On <date> ... wrote:" line in quoted replies.
+QUOTE_TIMEZONE = os.environ.get("QUOTE_TIMEZONE", "").strip() or "UTC"
 MAX_DELETES_PER_CALL = max(1, min(_env_int("MAX_DELETES_PER_CALL", 25), 100))
 MAX_DELETES_PER_DAY = _env_int("MAX_DELETES_PER_DAY", 100)
 
@@ -792,6 +795,13 @@ def _fetch_for_quote(mailbox: str, uid: int) -> bytes:
         _imap_close(conn)
 
 
+def _quote_tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(QUOTE_TIMEZONE)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ToolError(f"Unknown QUOTE_TIMEZONE {QUOTE_TIMEZONE!r}") from None
+
+
 def _load_reply(uid: int | None, mailbox: str | None) -> ReplyQuote | None:
     if uid is None:
         return None
@@ -801,8 +811,7 @@ def _load_reply(uid: int | None, mailbox: str | None) -> ReplyQuote | None:
     mailbox = mailbox or "INBOX"
     raw = _fetch_for_quote(mailbox, uid)
     try:
-        # None: dates keep the original's own UTC offset.
-        return quote_original(raw, QUOTE_STYLE, None)
+        return quote_original(raw, QUOTE_STYLE, _quote_tz())
     except ComposeError as exc:
         raise ToolError(str(exc)) from None
 
@@ -1363,6 +1372,10 @@ def _delete_messages_sync(uids: list[int], mailbox: str, permanent: bool) -> dic
 def _config_errors() -> list[str]:
     """Refuse configurations that would expose the server without sign-in."""
     errors = list(_send_from_errors(SEND_FROM))
+    try:
+        ZoneInfo(QUOTE_TIMEZONE)
+    except (ZoneInfoNotFoundError, ValueError):
+        errors.append(f"Unknown QUOTE_TIMEZONE {QUOTE_TIMEZONE!r} (use a name such as Europe/Paris)")
     if PUBLIC_HOSTS and not AUTH_ENABLED:
         errors.append("PUBLIC_HOSTS is set but OAUTH_ISSUER_URL is not: a public host "
                       "requires the sign-in layer")

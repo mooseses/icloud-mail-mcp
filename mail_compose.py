@@ -16,7 +16,7 @@ import mimetypes
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from email.message import EmailMessage
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
@@ -473,6 +473,98 @@ _MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", 
 _DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
+class _QuoteText(_HTMLToText):
+    """HTML to text for a quoted original, as Apple Mail writes it: one line
+    break between blocks (no blank line between every <div>), <br> as a line
+    break, and table cells separated by tabs."""
+
+    _BLOCK = _HTMLToText._BLOCK - {"br", "td", "th"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cells = 0
+        self._pre = 0
+
+    def _newline(self) -> None:
+        # Whitespace between tags (source formatting) does not count as text.
+        while self.parts and not self.parts[-1].strip(" ") and self.parts[-1] != "\n":
+            self.parts.pop()
+        if self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._SKIP:
+            self._skip += 1
+            return
+        if tag == "br":
+            self.parts.append("\n")
+        elif tag == "tr":
+            self._newline()
+            self._cells = 0
+        elif tag in ("td", "th"):
+            if self._cells:
+                self.parts.append("\t")
+            self._cells += 1
+        elif tag in self._BLOCK:
+            self._newline()
+        if tag == "pre":
+            self._pre += 1
+        if tag == "li":
+            self.parts.append("- ")
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self._SKIP:
+            self._skip = max(0, self._skip - 1)
+            return
+        if tag == "pre":
+            self._pre = max(0, self._pre - 1)
+        if tag in self._BLOCK and tag != "br":
+            self._newline()
+        if tag == "a":
+            self._href = None
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        data = data.replace("\xa0", " ")
+        if not self._pre:
+            data = re.sub(r"\s+", " ", data)
+        self.parts.append(data)
+
+    def text(self) -> str:
+        raw = "".join(self.parts)
+        raw = re.sub(r"[ \r\f\v]+", " ", raw)
+        raw = re.sub(r" *\n *", "\n", raw)
+        raw = re.sub(r" *\t *", "\t", raw)
+        return re.sub(r"\n{3,}", "\n\n", raw).strip("\n ")
+
+
+def quote_text_from_html(html: str) -> str:
+    p = _QuoteText()
+    try:
+        p.feed(html)
+        p.close()
+    except Exception:
+        return html_to_text(html)
+    return p.text()
+
+
+APPLE_HTML_OPEN = ('<html class="apple-mail-supports-explicit-dark-mode"><head>'
+                   '<meta http-equiv="content-type" content="text/html; charset=utf-8">')
+APPLE_BODY_OPEN = '</head><body dir="auto">'
+
+
+def apple_html(body_inner: str, head_extra: str = "") -> str:
+    """Apple Mail's page wrapper: no DOCTYPE, no viewport, no font."""
+    return f"{APPLE_HTML_OPEN}{head_extra}{APPLE_BODY_OPEN}{body_inner}</body></html>"
+
+
 @dataclass
 class ReplyQuote:
     """What a reply takes from the message it answers."""
@@ -483,6 +575,7 @@ class ReplyQuote:
     html: str                       # quote block for the HTML part
     inline_images_omitted: int
     truncated: bool
+    style: str = ""
 
 
 def _part_text(part: email.message.Message) -> str:
@@ -575,7 +668,10 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
         elif ctype == "text/html" and html_part is None:
             html_part = part
     orig_html = _part_text(html_part) if html_part is not None else None
-    if plain_part is not None:
+    if style == "apple" and orig_html is not None:
+        # Apple Mail quotes the HTML version, cells tab-separated.
+        orig_text = quote_text_from_html(_body_inner(orig_html))
+    elif plain_part is not None:
         orig_text = _part_text(plain_part)
     elif orig_html is not None:
         orig_text = html_to_text(orig_html)
@@ -608,6 +704,9 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
         dt = parsedate_to_datetime(raw_date) if raw_date else None
         if dt is not None and tz is not None and dt.tzinfo is not None:
             dt = dt.astimezone(tz)
+        if dt is not None and style == "apple":
+            # Apple Mail rounds to the nearest minute (20:50:54 shows as 20:51).
+            dt = (dt + timedelta(seconds=30)).replace(second=0, microsecond=0)
     except (TypeError, ValueError, IndexError, OverflowError):
         dt = None
     esc = _html.escape
@@ -630,20 +729,34 @@ def quote_original(raw: bytes, style: str, tz: tzinfo | None = None,
         when = _date_apple(dt) if dt else raw_date
         who = _person(*sender[0]) if sender else "(unknown sender)"
         line = f"On {when}, {who} wrote:" if when else f"{who} wrote:"
-        quoted = "\n".join((">" + (" " + l if l and not l.startswith(">") else l))
-                           for l in (orig_text.split("\n") if orig_text else [""]))
-        text = f"{line}\n\n{quoted}"
-        html = (f"<div><br></div>\n<div>{esc(line)}</div>\n"
-                f'<blockquote type="cite">{inner}</blockquote>')
+        # As Apple Mail: "> " before every line, the attribution included and
+        # followed by one "> " line.
+        lines = [line, ""] + (orig_text.split("\n") if orig_text else [])
+        text = "\n".join(f"> {l}" for l in lines)
+        html = (f'<div><div dir="ltr"><br><blockquote type="cite">{esc(line)}<br><br>'
+                f'</blockquote></div><blockquote type="cite"><div dir="ltr">{inner}</div>'
+                "</blockquote></div>")
 
     return ReplyQuote(message_id=mid if mid_ok else None,
                       references=" ".join(refs) if refs else None, subject=subject,
-                      text=text, html=html, inline_images_omitted=omitted, truncated=truncated)
+                      text=text, html=html, inline_images_omitted=omitted, truncated=truncated,
+                      style=style)
 
 
 def add_quote(text: str, html: str | None, quote: ReplyQuote) -> tuple[str, str]:
     """The new text and HTML with the quote below the new content."""
     new_text = (text.rstrip() + "\n\n" + quote.text) if text.strip() else quote.text
+    if quote.style == "apple":
+        # Apple Mail's wrapper around the new content and the quote; styles
+        # from a given html_body/css stay in the head.
+        if html is None:
+            inner, styles = text_to_html(text), ""
+        else:
+            head = re.search(r"<head[^>]*>(.*?)</head\s*>", html, re.I | re.S)
+            styles = "".join(re.findall(r"<style\b[^>]*>.*?</style\s*>", head.group(1),
+                                        re.I | re.S)) if head else ""
+            inner = _body_inner(html).strip("\n")
+        return new_text, apple_html(inner + quote.html, styles)
     base = html if html is not None else build_html(text_to_html(text), None)
     m = None
     for m in re.finditer(r"</body\s*>", base, re.I):
