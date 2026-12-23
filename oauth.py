@@ -151,6 +151,11 @@ def _norm_url(u: str | None) -> str:
 
 
 _LOOPBACK_RE = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?(/[^\s#]*)?$")
+# What a "*" entry of the allow-list may look like, and what may stand for its "*".
+_STAR_BASE_RE = re.compile(r"https://[^/*\s]+/([^*\s]*/)?")
+_STAR_REST_RE = re.compile(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*")
+# Google's account linking, which stores one refresh token and doesn't take a new one.
+_GOOGLE_LINK_RE = re.compile(r"https://oauth-redirect(-sandbox|-test)?\.googleusercontent\.com/")
 
 
 def _parse_trusted_proxies(value: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -215,6 +220,25 @@ def client_source(request: Request, trusted_proxies) -> str:
         if fwd is not None:
             return _source_key(fwd)
     return _source_key(peer)
+
+
+def redirect_matches(entry: str, uri: str) -> bool:
+    """True when `uri` is the allow-list's `entry`, or a callback below an `entry` that ends
+    in "/*": ChatGPT and Google put an ID that isn't known in advance at the callback's end."""
+    if not entry.endswith("*"):
+        return uri == entry
+    base = entry[:-1]
+    return bool(
+        _STAR_BASE_RE.fullmatch(base)
+        and uri.startswith(base)
+        and _STAR_REST_RE.fullmatch(uri[len(base) :])
+    )
+
+
+def keeps_refresh_token(client: OAuthClientInformationFull) -> bool:
+    """True for a client whose callbacks are all Google's: its refresh token never rotates."""
+    uris = [str(u) for u in client.redirect_uris or []]
+    return bool(uris) and all(_GOOGLE_LINK_RE.match(u) for u in uris)
 
 
 class OwnerOAuthProvider:
@@ -395,8 +419,9 @@ class OwnerOAuthProvider:
     # ---------------- clients ----------------
 
     def _redirect_allowed(self, uri: str) -> bool:
-        return uri in self.allowed_redirects or (
-            self.allow_loopback and bool(_LOOPBACK_RE.match(uri)))
+        if self.allow_loopback and _LOOPBACK_RE.match(uri):
+            return True
+        return any(redirect_matches(entry, uri) for entry in self.allowed_redirects)
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with self._lock:
@@ -484,10 +509,12 @@ class OwnerOAuthProvider:
                     scopes=authorization_code.scopes)
         return tok
 
-    def _issue(self, client_id: str, scopes: list[str]) -> OAuthToken:
+    def _issue(self, client_id: str, scopes: list[str],
+               refresh: str | None = None) -> OAuthToken:
+        """New tokens for the client; `refresh` is the refresh token to keep, if any."""
         now = int(time.time())
         access = "imcp_at_" + secrets.token_urlsafe(32)
-        refresh = "imcp_rt_" + secrets.token_urlsafe(32)
+        refresh = refresh or "imcp_rt_" + secrets.token_urlsafe(32)
         a_sha, r_sha = _sha(access), _sha(refresh)
         self._state["access"][a_sha] = {
             "client_id": client_id, "scopes": scopes, "resource": self.resource_url,
@@ -530,13 +557,16 @@ class OwnerOAuthProvider:
     async def exchange_refresh_token(self, client: OAuthClientInformationFull,
                                      refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
         h = _sha(refresh_token.token)
+        keep = keeps_refresh_token(client)
         with self._lock:
             old = self._state["refresh"].pop(h, None)
             if old:
                 self._state["access"].pop(old.get("access", ""), None)
-                self._state["rotated"][h] = {"client_id": client.client_id,
-                                             "expires_at": old["expires_at"]}
-            tok = self._issue(client.client_id, scopes or refresh_token.scopes)
+                if not keep:
+                    self._state["rotated"][h] = {"client_id": client.client_id,
+                                                 "expires_at": old["expires_at"]}
+            tok = self._issue(client.client_id, scopes or refresh_token.scopes,
+                              refresh_token.token if keep else None)
         self._audit("token_refreshed", client_id=client.client_id)
         return tok
 

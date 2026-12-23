@@ -67,6 +67,20 @@ Without `OAUTH_ISSUER_URL`, the server has no authentication and accepts request
 
 The owner signs in with the passphrase, and the sign-in page offers two separate checkboxes, one for sending (`mail.send`) and one for editing drafts and deleting mail (`mail.modify`); both remain unticked by default. Access tokens expire after one hour, refresh tokens after 30 days, and repeated wrong passphrases lock the source address for fifteen minutes. Deleting `data/oauth-state.json` while the container is stopped revokes every client.
 
+### ChatGPT and Gemini
+
+Only the Claude callback addresses are allowed by default. Other clients are added through `OAUTH_EXTRA_REDIRECT_URIS` in `.env`, as a comma-separated list that names only the clients in use:
+
+| Client | Entry |
+|---|---|
+| ChatGPT | `https://chatgpt.com/connector/oauth/*` |
+| Gemini app | `https://oauth-redirect.googleusercontent.com/r/*,https://oauth-redirect.googleusercontent.com/a/*` |
+| Antigravity CLI | `https://antigravity.google/oauth-callback` |
+
+An https entry that ends in `/*` allows every callback below that path, since ChatGPT and Google append an identifier that is not known in advance. Refresh tokens rotate for every client except Google, whose account linking requires a token that never changes. Gemini CLI uses a loopback callback, which is already allowed.
+
+Both boxes on the sign-in page should remain unticked for these clients, as the connection is then limited to reading mail.
+
 ## Safety design
 
 - The IMAP client permits only an allow-list of commands, opens mailboxes with `EXAMINE` and fetches with `BODY.PEEK`. A change to the mailbox is accepted only for the UIDs that `update_draft` or `delete_messages` names, and only on a connection reserved for that change.
