@@ -46,6 +46,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
+from login_status import watch
 from mail_compose import (
     Attachment,
     ComposeError,
@@ -180,6 +181,10 @@ MAX_DELETES_PER_DAY = _env_int("MAX_DELETES_PER_DAY", 100)
 # refused logins" below).
 AUTH_FAIL_THRESHOLD = _env_int("AUTH_FAIL_THRESHOLD", 3)
 AUTH_COOLDOWN_SECONDS = _env_int("AUTH_COOLDOWN_SECONDS", 900)
+# After this many hours without a successful login, the server tests the
+# password with one login of its own (see "Check of the password"). 0 turns
+# the test off.
+LOGIN_CHECK_HOURS = _env_int("LOGIN_CHECK_HOURS", 12)
 # Reading reuses one IMAP connection for at most this many seconds; 0 turns the
 # reuse off (see "One reused connection for reading" below).
 IMAP_POOL_MAX_AGE = _env_int("IMAP_POOL_MAX_AGE", 1200)
@@ -316,7 +321,8 @@ _login_gate = threading.Lock()  # held for the duration of one login
 _LOGIN_GATE_WAIT = 90
 _IMAP_TRANSIENT_CODES = ("[UNAVAILABLE]", "[INUSE]", "[LIMIT]", "[SERVERBUG]")
 _login: dict[str, Any] = {"refused": 0, "paused_until": 0.0, "paused_until_utc": None,
-                          "last_refusal": None, "last_refusal_at": None, "pauses": 0}
+                          "last_refusal": None, "last_refusal_at": None, "pauses": 0,
+                          "last_ok": None}
 
 
 def _utc_iso(ts: float) -> str:
@@ -393,6 +399,7 @@ def _login_refused(service: str, exc: BaseException) -> str:
 def _login_ok() -> None:
     """A successful login ends any pause and resets the count."""
     with _login_lock:
+        _login["last_ok"] = time.monotonic()
         if _login["refused"] or _login["paused_until"]:
             _login.update(refused=0, paused_until=0.0, paused_until_utc=None)
 
@@ -416,7 +423,7 @@ def _login_reset() -> None:
     """Forget every refusal and pause (used by the tests)."""
     with _login_lock:
         _login.update(refused=0, paused_until=0.0, paused_until_utc=None,
-                      last_refusal=None, last_refusal_at=None, pauses=0)
+                      last_refusal=None, last_refusal_at=None, pauses=0, last_ok=None)
 
 
 def _imap_connect() -> GuardedIMAP:
@@ -449,6 +456,46 @@ def _imap_close(conn: GuardedIMAP) -> None:
 
 
 # --------------------------------------------------------------------------
+# Check of the password
+# --------------------------------------------------------------------------
+#
+# A revoked password would otherwise remain unnoticed until the next tool
+# call. The state is written to DATA_DIR/login-status, which the alert script
+# of the NAS reads (see login_status.py). The rules protect the account:
+#
+# - The server logs in by itself only when no login succeeded during the last
+#   LOGIN_CHECK_HOURS, and never in the first LOGIN_CHECK_START seconds, so
+#   that a container that restarts repeatedly causes no series of logins.
+# - The login uses _imap_connect, and therefore the pause and the gate above.
+# - After a refusal, the server makes no further attempt of its own. The state
+#   remains "refused" until a login for a tool call succeeds or the container
+#   is recreated with a new password.
+# - An attempt without an answer about the password, for example during a
+#   network failure, is repeated after LOGIN_CHECK_RETRY seconds.
+
+LOGIN_CHECK_START = 600
+LOGIN_CHECK_RETRY = 3600
+_check: dict[str, float] = {"not_before": time.monotonic() + LOGIN_CHECK_START}
+
+
+def _login_state() -> str:
+    """"ok", "refused" or "unknown" (no login since the start), after a test of the password if one is due."""
+    with _login_lock:
+        refused, last_ok = _login["refused"], _login["last_ok"]
+    now = time.monotonic()
+    if (not refused and LOGIN_CHECK_HOURS > 0 and now >= _check["not_before"]
+            and (last_ok is None or now - last_ok >= LOGIN_CHECK_HOURS * 3600)):
+        _check["not_before"] = now + LOGIN_CHECK_RETRY
+        try:
+            _imap_close(_imap_connect())
+        except (ToolError, OSError) as exc:
+            log.info("The check of the password did not succeed: %s", type(exc).__name__)
+        with _login_lock:
+            refused, last_ok = _login["refused"], _login["last_ok"]
+    return "refused" if refused else "unknown" if last_ok is None else "ok"
+
+
+# --------------------------------------------------------------------------
 # One reused connection for reading
 # --------------------------------------------------------------------------
 #
@@ -473,8 +520,8 @@ def _imap_close(conn: GuardedIMAP) -> None:
 #   rather than a minute. It is replaced after
 #   IMAP_POOL_MAX_AGE seconds and whenever logins are paused (see above), so
 #   that reading stops together with the logins.
-# - Nothing runs in the background: a new connection is opened only when a
-#   tool call needs one, through _imap_connect and therefore through the
+# - Nothing here runs in the background: a new connection is opened only when
+#   a tool call needs one, through _imap_connect and therefore through the
 #   login pause.
 
 _pool_lock = threading.Lock()
@@ -1694,6 +1741,8 @@ def _config_errors() -> list[str]:
         errors.append(f"Unknown QUOTE_TIMEZONE {QUOTE_TIMEZONE!r} (use a name such as Europe/Paris)")
     if AUTH_FAIL_THRESHOLD < 1 or AUTH_COOLDOWN_SECONDS < 0:
         errors.append("AUTH_FAIL_THRESHOLD must be at least 1 and AUTH_COOLDOWN_SECONDS at least 0")
+    if LOGIN_CHECK_HOURS < 0:
+        errors.append("LOGIN_CHECK_HOURS must be 0 (no check) or a number of hours")
     if IMAP_POOL_MAX_AGE < 0:
         errors.append("IMAP_POOL_MAX_AGE must be 0 (no reuse) or a number of seconds")
     if PUBLIC_HOSTS and not AUTH_ENABLED:
@@ -2273,6 +2322,8 @@ def main() -> None:
     if MODIFY_ENABLED:
         log.info("Modify limits: max_deletes_per_call=%s max_deletes_per_day=%s trash=%s",
                  MAX_DELETES_PER_CALL, MAX_DELETES_PER_DAY, TRASH_MAILBOX or "auto-detect")
+    if check_dir_writable(DATA_DIR) is None:
+        watch(DATA_DIR, _login_state)
     uvicorn.run(build_app(), host=LISTEN_HOST, port=LISTEN_PORT,
                 proxy_headers=False, server_header=False, log_level="info")
 

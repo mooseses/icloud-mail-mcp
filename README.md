@@ -50,6 +50,7 @@ A change to `.env` becomes effective only when the container is recreated with `
 | `MAX_ATTACHMENTS`, `MAX_ATTACHMENTS_MB` | Attachment limits per message (defaults 10 files and 10 MB, which presuppose the 256 MB memory limit of the compose file). |
 | `MAX_DELETES_PER_CALL`, `MAX_DELETES_PER_DAY` | Maximum deletions per call and per UTC day (defaults 25 and 100). |
 | `AUTH_FAIL_THRESHOLD`, `AUTH_COOLDOWN_SECONDS` | After three refused logins in a row, no login is attempted for fifteen minutes, in order to prevent a revoked password from causing a series of failed logins at Apple. |
+| `LOGIN_CHECK_HOURS` | After twelve hours without a successful login, the server tests the password with one login of its own, and refrains from further tests after a refusal. The state (`ok`, `refused` or `unknown`) is written to `data/login-status`, which the alert script of the NAS reads; `0` turns the test off. |
 | `IMAP_POOL_MAX_AGE` | Lifetime of the reused reading connection in seconds (default 1200; `0` disables the reuse). |
 | `QUOTE_TIMEZONE` | IANA time zone for the "wrote:" line of quoted replies (default UTC). |
 | `PUBLIC_HOSTS` | Public host names that may reach the server; every other `Host` header receives `421`. |
